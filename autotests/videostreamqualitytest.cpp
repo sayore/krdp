@@ -75,6 +75,7 @@ private Q_SLOTS:
         vs->setRequestedSize(QSize(1280, 720));
         vs->setRequestedSize(QSize(2560, 1440));
         vs->setRequestedSize(QSize(1920, 1080));
+        vs->setRequestedSize(QSize(1533, 871)); // odd drag dimensions aligned cleanly for YUV420
         vs->setRequestedSize(QSize()); // empty size ignored cleanly
         vs->reset();
 

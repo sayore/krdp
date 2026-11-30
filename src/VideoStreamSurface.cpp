@@ -39,7 +39,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
         encodedStream->setEncoder(PipeWireEncodedStream::H264Baseline);
         encodedStream->setQuality(quality);
         encodedStream->setMaxFramerate(requestedFrameRate, 1);
-        encodedStream->setMaxPendingFrames(requestedFrameRate);
+        // Keep the pre-encoder buffer tight (4 frames vs KPipeWire's 50-frame default)
+        // so bursty motion drops stale unencoded frames immediately instead of building ~1s lag.
+        encodedStream->setMaxPendingFrames(4);
         if (requestedSize.isValid()) {
             encodedStream->setRequestedSize(requestedSize);
         }

@@ -4,6 +4,8 @@
 
 #include "Cursor.h"
 
+#include <optional>
+
 #include <QHash>
 
 #include <freerdp/freerdp.h>
@@ -32,7 +34,7 @@ public:
 
     CursorType cursorType = CursorType::SystemDefault;
 
-    CursorUpdate *lastUsedCursor = nullptr;
+    std::optional<uint32_t> lastUsedCacheId;
 
     QHash<uint32_t, CursorUpdate> cursorCache;
 };
@@ -67,14 +69,22 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         return;
     }
 
+    const uint32_t maxCacheSize = freerdp_settings_get_uint32(d->session->rdpPeerContext()->settings, FreeRDP_PointerCacheSize);
+    if (maxCacheSize == 0) {
+        return;
+    }
+
     // Show a bitmap image for the cursor.
     setCursorType(CursorType::Image);
 
     // If we're already showing it, simply update the last used timestamp and
-    // do nothing else.
-    if (d->lastUsedCursor && *d->lastUsedCursor == update) {
-        d->lastUsedCursor->lastUsed = std::chrono::steady_clock::now();
-        return;
+    // do nothing else. Look up by cacheId rather than holding a raw pointer into QHash.
+    if (d->lastUsedCacheId.has_value()) {
+        auto currentIt = d->cursorCache.find(*d->lastUsedCacheId);
+        if (currentIt != d->cursorCache.end() && *currentIt == update) {
+            currentIt->lastUsed = std::chrono::steady_clock::now();
+            return;
+        }
     }
 
     auto context = d->session->rdpPeerContext();
@@ -86,7 +96,7 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         return update == cached;
     });
     if (itr != d->cursorCache.end()) {
-        d->lastUsedCursor = &itr.value();
+        d->lastUsedCacheId = itr->cacheId;
         itr->lastUsed = std::chrono::steady_clock::now();
         POINTER_CACHED_UPDATE pointerCachedUpdate;
         pointerCachedUpdate.cacheIndex = itr->cacheId;
@@ -103,7 +113,7 @@ void Cursor::update(const Cursor::CursorUpdate &update)
     newCursor.lastUsed = std::chrono::steady_clock::now();
 
     // Evict least recently used cursor from the cache if it has grown too large.
-    if (d->cursorCache.size() >= freerdp_settings_get_uint32(d->session->rdpPeerContext()->settings, FreeRDP_PointerCacheSize)) {
+    if (static_cast<uint32_t>(d->cursorCache.size()) >= maxCacheSize) {
         auto lru = std::min_element(d->cursorCache.cbegin(), d->cursorCache.cend(), [](const CursorUpdate &first, const CursorUpdate &second) {
             return first.lastUsed < second.lastUsed;
         });
@@ -147,8 +157,8 @@ void Cursor::update(const Cursor::CursorUpdate &update)
     updatePointer->PointerCached(context, &pointerCachedUpdate);
 
     // Actually insert the new cursor into the cache.
-    auto inserted = d->cursorCache.insert(newCursor.cacheId, newCursor);
-    d->lastUsedCursor = &inserted.value();
+    d->cursorCache.insert(newCursor.cacheId, newCursor);
+    d->lastUsedCacheId = newCursor.cacheId;
 }
 
 void Cursor::setCursorType(Cursor::CursorType type)
@@ -160,7 +170,7 @@ void Cursor::setCursorType(Cursor::CursorType type)
     d->cursorType = type;
 
     if (type != CursorType::Image) {
-        d->lastUsedCursor = nullptr;
+        d->lastUsedCacheId.reset();
         POINTER_SYSTEM_UPDATE pointerSystemUpdate;
         pointerSystemUpdate.type = type == CursorType::Hidden ? SYSPTR_NULL : SYSPTR_DEFAULT;
         d->session->rdpPeerContext()->update->pointer->PointerSystem(d->session->rdpPeerContext(), &pointerSystemUpdate);

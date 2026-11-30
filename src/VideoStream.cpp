@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -167,6 +168,7 @@ public:
 
     std::jthread frameSubmissionThread;
     std::mutex frameQueueMutex;
+    std::condition_variable frameQueueCv;
     QQueue<VideoFrame> frameQueue;
     QSet<uint32_t> pendingFrames;
     bool frameAcknowledgementSuspended = false;
@@ -282,6 +284,7 @@ void VideoStream::setActiveEncodingMode(EncodingMode mode, bool forceSurfaceInit
         std::lock_guard lock(d->frameQueueMutex);
         d->frameQueue.clear();
     }
+    d->frameQueueCv.notify_all();
     if (d->session->isAuthenticated()) {
         d->surface->setActiveEncodingMode(mode, d->quality, d->requestedFrameRate.load());
     }
@@ -362,12 +365,15 @@ bool VideoStream::initialize()
     connect(d->session->networkDetection(), &NetworkDetection::bandwidthChanged, this, &VideoStream::updateAdaptiveQuality);
 
     d->frameSubmissionThread = std::jthread([this](std::stop_token token) {
-        while (!token.stop_requested()) {
+        while (!token.stop_requested() && !d->closing.load(std::memory_order_acquire)) {
             const bool capsReady = d->capsConfirmed.load(std::memory_order_acquire);
             if (!d->gfxContext || !capsReady) {
                 d->inFlightBlockedSince = {};
                 d->stallWarningLogged = false;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::unique_lock lock(d->frameQueueMutex);
+                d->frameQueueCv.wait_for(lock, std::chrono::milliseconds(10), [&]() {
+                    return token.stop_requested() || d->closing.load(std::memory_order_acquire) || d->capsConfirmed.load(std::memory_order_acquire);
+                });
                 continue;
             }
 
@@ -396,7 +402,10 @@ bool VideoStream::initialize()
                                         << "ackSuspended=" << ackSuspended << "framesSent=" << d->framesSent << "acksReceived=" << d->acksReceived;
                     }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::unique_lock lock(d->frameQueueMutex);
+                d->frameQueueCv.wait_for(lock, std::chrono::milliseconds(5), [&]() {
+                    return token.stop_requested() || d->closing.load(std::memory_order_acquire) || hasInFlightCapacity();
+                });
                 continue;
             }
             d->inFlightBlockedSince = {};
@@ -405,12 +414,17 @@ bool VideoStream::initialize()
             VideoFrame nextFrame;
             {
                 std::unique_lock lock(d->frameQueueMutex);
+                if (d->frameQueue.isEmpty()) {
+                    const int fps = std::clamp(d->requestedFrameRate.load(), 1, 240);
+                    d->frameQueueCv.wait_for(lock, std::chrono::milliseconds(std::max(1, 1000 / fps)), [&]() {
+                        return token.stop_requested() || d->closing.load(std::memory_order_acquire) || !d->frameQueue.isEmpty();
+                    });
+                }
                 if (!d->frameQueue.isEmpty()) {
                     nextFrame = d->frameQueue.takeFirst();
                 }
             }
             if (nextFrame.size.isEmpty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000) / d->requestedFrameRate.load());
                 continue;
             }
             sendFrame(nextFrame);
@@ -435,6 +449,7 @@ void VideoStream::close()
     }
     if (d->frameSubmissionThread.joinable()) {
         d->frameSubmissionThread.request_stop();
+        d->frameQueueCv.notify_all();
         d->frameSubmissionThread.join();
     }
 
@@ -490,6 +505,7 @@ void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
         nextFrame.damage += lastDamage;
         d->frameQueue.append(std::move(nextFrame));
     }
+    d->frameQueueCv.notify_one();
     updateBackpressure();
 }
 
@@ -556,11 +572,14 @@ void VideoStream::seedQuality(quint8 quality)
     applyQuality();
 }
 
-void VideoStream::setRequestedSize(const QSize &size)
+void VideoStream::setRequestedSize(const QSize &rawSize)
 {
-    if (size.isEmpty()) {
+    if (rawSize.isEmpty()) {
         return;
     }
+    // Enforce even pixel dimensions (>= 200x200) so YUV420 H.264 encoders (libx264 / VAAPI)
+    // and RDPGFX AVC420 surfaces never fail on odd window drag sizes.
+    const QSize size(std::clamp(rawSize.width(), 200, 8192) & ~1, std::clamp(rawSize.height(), 200, 8192) & ~1);
     const bool sizeChanged = (d->surface->requestedSize != size);
     if (sizeChanged) {
         // Restore target quality and pause adaptive down-scaling across encoder
@@ -726,6 +745,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
         }
         d->capsConfirmed.store(true, std::memory_order_release);
     }
+    d->frameQueueCv.notify_all();
 
     Q_EMIT capsConfirmed();
     return CHANNEL_RC_OK;
@@ -735,50 +755,56 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
 {
     const uint32_t id = frameAcknowledge->frameId;
 
-    std::lock_guard lock(d->pendingFramesMutex);
+    {
+        std::lock_guard lock(d->pendingFramesMutex);
 
-    const bool wasSuspended = d->frameAcknowledgementSuspended;
-    d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
-    if (d->frameAcknowledgementSuspended) {
-        if (!wasSuspended) {
-            qCInfo(KRDP) << "Client suspended RDPGFX frame acknowledgements (frameId=" << id << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded
-                         << ")";
+        const bool wasSuspended = d->frameAcknowledgementSuspended;
+        d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
+        if (d->frameAcknowledgementSuspended) {
+            if (!wasSuspended) {
+                qCInfo(KRDP) << "Client suspended RDPGFX frame acknowledgements (frameId=" << id << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded
+                             << ")";
+            }
+            d->pendingFrames.clear();
+            d->frameQueueCv.notify_one();
+            return CHANNEL_RC_OK;
         }
-        d->pendingFrames.clear();
-        return CHANNEL_RC_OK;
-    }
-    if (wasSuspended) {
-        qCInfo(KRDP) << "Client resumed RDPGFX frame acknowledgements (frameId=" << id << ", queueDepth=" << frameAcknowledge->queueDepth << ")";
-    }
+        if (wasSuspended) {
+            qCInfo(KRDP) << "Client resumed RDPGFX frame acknowledgements (frameId=" << id << ", queueDepth=" << frameAcknowledge->queueDepth << ")";
+        }
 
-    // Frames on the single ordered RDPGFX DVC are decoded in FIFO order. Removing
-    // both the exact frameId and any older pending frameIds (wraparound-safe)
-    // prevents coalesced or skipped ACKs from permanently saturating the window.
-    int erasedCount = 0;
-    for (auto itr = d->pendingFrames.begin(); itr != d->pendingFrames.end();) {
-        if (static_cast<int32_t>(id - *itr) >= 0) {
-            itr = d->pendingFrames.erase(itr);
-            erasedCount++;
+        // Frames on the single ordered RDPGFX DVC are decoded in FIFO order. Removing
+        // both the exact frameId and any older pending frameIds (wraparound-safe)
+        // prevents coalesced or skipped ACKs from permanently saturating the window.
+        int erasedCount = 0;
+        for (auto itr = d->pendingFrames.begin(); itr != d->pendingFrames.end();) {
+            if (static_cast<int32_t>(id - *itr) >= 0) {
+                itr = d->pendingFrames.erase(itr);
+                erasedCount++;
+            } else {
+                ++itr;
+            }
+        }
+
+        if (erasedCount == 0) {
+            qCWarning(KRDP) << "Got frame acknowledge for an unknown frame:" << id << "(queueDepth=" << frameAcknowledge->queueDepth
+                            << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded << ")";
+            return CHANNEL_RC_OK;
+        }
+
+        d->acksReceived++;
+        if (d->acksReceived <= 10) {
+            qCInfo(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
+                         << "totalDecoded=" << frameAcknowledge->totalFramesDecoded << "erased=" << erasedCount
+                         << "pendingRemaining=" << d->pendingFrames.size();
         } else {
-            ++itr;
+            qCDebug(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
+                          << "totalDecoded=" << frameAcknowledge->totalFramesDecoded << "erased=" << erasedCount
+                          << "pendingRemaining=" << d->pendingFrames.size();
         }
     }
 
-    if (erasedCount == 0) {
-        qCWarning(KRDP) << "Got frame acknowledge for an unknown frame:" << id << "(queueDepth=" << frameAcknowledge->queueDepth
-                        << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded << ")";
-        return CHANNEL_RC_OK;
-    }
-
-    d->acksReceived++;
-    if (d->acksReceived <= 10) {
-        qCInfo(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
-                     << "totalDecoded=" << frameAcknowledge->totalFramesDecoded << "erased=" << erasedCount << "pendingRemaining=" << d->pendingFrames.size();
-    } else {
-        qCDebug(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
-                      << "totalDecoded=" << frameAcknowledge->totalFramesDecoded << "erased=" << erasedCount << "pendingRemaining=" << d->pendingFrames.size();
-    }
-
+    d->frameQueueCv.notify_one();
     return CHANNEL_RC_OK;
 }
 
