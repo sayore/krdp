@@ -199,6 +199,20 @@ else
     fi
 fi
 
+# Register root-owned XDG desktop entry in /usr/local/share/applications (never touching pacman-managed /usr/share)
+# so KWin Wayland grants zkde_screencast_unstable_v1 to /opt/foxcore-krdp/bin/krdpserver for multi-monitor virtual outputs.
+if [[ "${EUID}" -eq 0 && -f "${INSTALL_PREFIX}/share/applications/org.kde.krdpserver.desktop" ]]; then
+    LOCAL_APP_DIR="/usr/local/share/applications"
+    LOCAL_DESKTOP_FILE="${LOCAL_APP_DIR}/org.kde.krdpserver-foxcore.desktop"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] install -m 0644 ${INSTALL_PREFIX}/share/applications/org.kde.krdpserver.desktop ${LOCAL_DESKTOP_FILE}"
+    else
+        mkdir -p "${LOCAL_APP_DIR}"
+        install -o root -g root -m 0644 "${INSTALL_PREFIX}/share/applications/org.kde.krdpserver.desktop" "${LOCAL_DESKTOP_FILE}"
+        echo "[foxcore-install] Registered KWin Wayland desktop entry: ${LOCAL_DESKTOP_FILE}"
+    fi
+fi
+
 # Verify installed binary runs as target user and enforces security policies before touching any service
 INSTALLED_BIN="${INSTALL_PREFIX}/bin/krdpserver"
 if [[ "${DRY_RUN}" -eq 0 ]]; then
