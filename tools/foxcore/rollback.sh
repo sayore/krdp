@@ -148,6 +148,11 @@ elif [[ -f "${USER_UNIT_PATH}" ]]; then
     run rm -f "${USER_UNIT_PATH}"
 fi
 
+# 2b. Remove FOXCORE KWin Wayland desktop entry if present
+if [[ "${EUID}" -eq 0 && -f "/usr/local/share/applications/org.kde.krdpserver-foxcore.desktop" ]]; then
+    run rm -f "/usr/local/share/applications/org.kde.krdpserver-foxcore.desktop"
+fi
+
 # 3. Restore stock TCP app-org.kde.krdpserver.service if install.sh disabled it
 if [[ "${DISABLED_TCP_KRDP}" -eq 1 ]]; then
     echo "[foxcore-rollback] Restoring stock TCP app-org.kde.krdpserver.service..."
