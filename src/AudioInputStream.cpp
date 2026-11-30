@@ -652,8 +652,8 @@ bool AudioInputStream::Private::ensurePipeWireSourceLocked(uint32_t sampleRate, 
 
     char latencySpec[64] = {};
     std::snprintf(latencySpec, sizeof(latencySpec), "%zu/%u", framesPerChunk, sampleRate);
-    char maxLatencySpec[64] = {};
-    std::snprintf(maxLatencySpec, sizeof(maxLatencySpec), "%zu/%u", framesPerChunk * 2, sampleRate);
+    char rateSpec[64] = {};
+    std::snprintf(rateSpec, sizeof(rateSpec), "1/%u", sampleRate);
 
     pw_thread_loop_lock(pwLoop);
 
@@ -681,8 +681,8 @@ bool AudioInputStream::Private::ensurePipeWireSourceLocked(uint32_t sampleRate, 
                                              "2000",
                                              PW_KEY_NODE_LATENCY,
                                              latencySpec,
-                                             PW_KEY_NODE_MAX_LATENCY,
-                                             maxLatencySpec,
+                                             PW_KEY_NODE_RATE,
+                                             rateSpec,
                                              nullptr);
 
     pwStream = pw_stream_new_simple(pw_thread_loop_get_loop(pwLoop), "Remote Microphone (RDP)", props, &pwStreamEvents, this);

@@ -251,6 +251,57 @@ private Q_SLOTS:
 
         QVERIFY(!KRdp::AudioInputStream::selectBestClientFormat(nullptr, 0).has_value());
     }
+
+    void testCrossfadeChunksContinuity()
+    {
+        // Verify zero-click endpoint continuity: out[0] == first[0], out[last] == second[last],
+        // midpoint blends evenly, and stereo channels remain independent.
+        constexpr size_t Frames = 5;
+        constexpr uint16_t Channels = 2;
+        const std::array<int16_t, Frames * Channels> first = {
+            1000,
+            -2000, // f=0
+            1000,
+            -2000, // f=1
+            1000,
+            -2000, // f=2
+            1000,
+            -2000, // f=3
+            1000,
+            -2000, // f=4
+        };
+        const std::array<int16_t, Frames * Channels> second = {
+            5000,
+            2000, // f=0
+            5000,
+            2000, // f=1
+            5000,
+            2000, // f=2
+            5000,
+            2000, // f=3
+            5000,
+            2000, // f=4
+        };
+        std::array<int16_t, Frames * Channels> out{};
+        KRdp::AudioStream::crossfadeChunks(first.data(), second.data(), out.data(), Frames, Channels);
+
+        // f=0: 100% first
+        QCOMPARE(out[0], int16_t(1000));
+        QCOMPARE(out[1], int16_t(-2000));
+        // f=2 (midpoint): 50% first + 50% second
+        QCOMPARE(out[4], int16_t(3000));
+        QCOMPARE(out[5], int16_t(0));
+        // f=4 (end): 100% second
+        QCOMPARE(out[8], int16_t(5000));
+        QCOMPARE(out[9], int16_t(2000));
+
+        // Single-frame and null guards
+        std::array<int16_t, 2> singleOut{};
+        KRdp::AudioStream::crossfadeChunks(first.data(), second.data(), singleOut.data(), 1, Channels);
+        QCOMPARE(singleOut[0], int16_t(5000));
+        QCOMPARE(singleOut[1], int16_t(2000));
+        KRdp::AudioStream::crossfadeChunks(nullptr, second.data(), singleOut.data(), 1, Channels);
+    }
 };
 
 QTEST_MAIN(AudioStreamTest)
