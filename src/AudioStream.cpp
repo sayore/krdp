@@ -222,12 +222,12 @@ public:
     RdpsndServerContextPtr rdpsndContext = RdpsndServerContextPtr(nullptr, rdpsnd_server_context_free);
 
     std::array<AUDIO_FORMAT, 4> serverFormats = {
-        makePcmFormat(48000, 2, 16),
         makePcmFormat(44100, 2, 16),
-        makePcmFormat(48000, 1, 16),
+        makePcmFormat(48000, 2, 16),
         makePcmFormat(44100, 1, 16),
+        makePcmFormat(48000, 1, 16),
     };
-    AUDIO_FORMAT srcFormat = makePcmFormat(48000, 2, 16);
+    AUDIO_FORMAT srcFormat = makePcmFormat(44100, 2, 16);
 
     std::atomic<bool> initialized{false};
     std::atomic<bool> enabled{false};
@@ -329,6 +329,28 @@ bool AudioStream::isChunkAudible(const int16_t *samples, size_t sampleCount)
         }
     }
     return false;
+}
+
+void AudioStream::crossfadeChunks(const int16_t *first, const int16_t *second, int16_t *out, size_t frames, uint16_t channels)
+{
+    if (!first || !second || !out || frames == 0 || channels == 0) {
+        return;
+    }
+    if (frames == 1) {
+        std::memcpy(out, second, channels * sizeof(int16_t));
+        return;
+    }
+
+    const int32_t denom = static_cast<int32_t>(frames - 1);
+    for (size_t f = 0; f < frames; ++f) {
+        const int32_t wSecond = static_cast<int32_t>(f);
+        const int32_t wFirst = denom - wSecond;
+        const size_t base = f * channels;
+        for (uint16_t c = 0; c < channels; ++c) {
+            const int32_t blended = (static_cast<int32_t>(first[base + c]) * wFirst + static_cast<int32_t>(second[base + c]) * wSecond) / denom;
+            out[base + c] = static_cast<int16_t>(std::clamp(blended, -32768, 32767));
+        }
+    }
 }
 
 AudioStream::AudioStream(RdpConnection *session)
@@ -495,12 +517,17 @@ UINT AudioStream::Private::onConfirmBlock(RdpsndServerContext *, BYTE confirmBlo
 }
 
 #ifdef HAVE_PIPEWIRE_AUDIO
-void AudioStream::Private::pwStateChangedCallback(void *, enum pw_stream_state oldState, enum pw_stream_state state, const char *error)
+void AudioStream::Private::pwStateChangedCallback(void *userdata, enum pw_stream_state oldState, enum pw_stream_state state, const char *error)
 {
     if (state == PW_STREAM_STATE_ERROR) {
         qCWarning(KRDP) << "RDPSND PipeWire audio stream error:" << (error ? error : "unknown");
     } else {
         qCInfo(KRDP) << "RDPSND PipeWire audio stream state:" << pw_stream_state_as_string(oldState) << "->" << pw_stream_state_as_string(state);
+    }
+    if (oldState == PW_STREAM_STATE_STREAMING && state != PW_STREAM_STATE_STREAMING) {
+        if (auto *self = reinterpret_cast<AudioStream::Private *>(userdata)) {
+            self->clientDelayMs.store(-1, std::memory_order_release);
+        }
     }
 }
 
@@ -545,12 +572,13 @@ bool AudioStream::Private::startPipeWireCaptureLocked(uint32_t sampleRate, uint1
         pw_init(nullptr, nullptr);
     });
 
-    // ~10 ms RDPSND packets (480 frames @ 48 kHz). 5 ms packets caused frequent client underruns
-    // on VMBus scheduling jitter, which made the Windows client grow its playout buffer over time.
+    // ~10 ms RDPSND packets (441 frames @ 44.1 kHz, 480 frames @ 48 kHz). 5 ms packets caused
+    // client underruns on VMBus scheduling jitter, making the Windows client inflate its buffer.
     framesPerChunk = std::max<size_t>(240, sampleRate / 100);
     samplesPerChunk = framesPerChunk * channels;
-    // Bounded ring buffer (~80 ms minimum, rounded to power-of-two) allocated ONCE before RT thread starts.
-    ringBuffer.configure(samplesPerChunk * 8);
+    // Generous bounded SPSC ring buffer (~370 ms safety capacity) allocated ONCE before RT thread starts,
+    // so PipeWire 1024/2048-frame graph quanta never overflow or trigger false trimming.
+    ringBuffer.configure(std::max<size_t>(32768, samplesPerChunk * 32));
 
     if (wakeEventFd < 0) {
         wakeEventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -580,11 +608,13 @@ bool AudioStream::Private::startPipeWireCaptureLocked(uint32_t sampleRate, uint1
 
     char latencySpec[64] = {};
     std::snprintf(latencySpec, sizeof(latencySpec), "%zu/%u", framesPerChunk, sampleRate);
-    char maxLatencySpec[64] = {};
-    std::snprintf(maxLatencySpec, sizeof(maxLatencySpec), "%zu/%u", framesPerChunk, sampleRate);
+    char rateSpec[64] = {};
+    std::snprintf(rateSpec, sizeof(rateSpec), "1/%u", sampleRate);
 
     pw_thread_loop_lock(pwLoop);
 
+    // Advertise target 10 ms node.latency and native node.rate WITHOUT pinning node.max-latency,
+    // so apps with larger quanta (browsers, VoIP, games) and hypervisor vCPU jitter never xrun.
     pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE,
                                              "Audio",
                                              PW_KEY_MEDIA_CLASS,
@@ -609,8 +639,8 @@ bool AudioStream::Private::startPipeWireCaptureLocked(uint32_t sampleRate, uint1
                                              "2000",
                                              PW_KEY_NODE_LATENCY,
                                              latencySpec,
-                                             PW_KEY_NODE_MAX_LATENCY,
-                                             maxLatencySpec,
+                                             PW_KEY_NODE_RATE,
+                                             rateSpec,
                                              "session.suspend-timeout-seconds",
                                              "0",
                                              "monitor.channel-volumes",
@@ -758,16 +788,18 @@ void AudioStream::Private::onActivated(RdpsndServerContext *context)
 void AudioStream::Private::runTxLoop(std::stop_token stopToken, size_t chunkFrames, size_t chunkSamples)
 {
     const auto startTime = std::chrono::steady_clock::now();
+    const uint16_t channels = chunkFrames > 0 ? static_cast<uint16_t>(std::max<size_t>(1, chunkSamples / chunkFrames)) : 2;
     constexpr int SilenceTailChunks = 30; // 300 ms tail at 10 ms/chunk
-    constexpr int MaxInFlightBlocks = 12; // backstop only (~120 ms); client delay control does the real work
-    constexpr size_t MaxBufferedChunksBeforeTrim = 4; // server-side backlog above ~40 ms is stale
-    // Client playout delay control: above HighWater, drop chunks (preferring quiet ones) until LowWater.
-    constexpr int DelayHighWaterMs = 250;
-    constexpr int DelayLowWaterMs = 150;
-    constexpr int DelayForceDropMs = 500;
+    constexpr int MaxInFlightBlocks = 12; // backstop (~120 ms)
+    constexpr size_t MaxBufferedChunksBeforeTrim = 12; // ~120 ms server-side ceiling (well above 2048-frame PipeWire quanta)
+    // Client playout delay safety net: above HighWater, smoothly crossfade-merge chunks until LowWater.
+    constexpr int DelayHighWaterMs = 280;
+    constexpr int DelayLowWaterMs = 160;
+    constexpr int DelayForceDropMs = 600;
     constexpr int QuietPeak = 2048; // ~-24 dBFS
-    constexpr int MinChunksBetweenDriftDrops = 3;
+    constexpr int MinChunksBetweenDriftDrops = 9; // at most 1 smooth crossfade per ~100 ms (never motorboats/flaps)
     int silentChunksRemaining = 0;
+    bool activeBurst = false;
     bool draining = false;
     int chunksSinceDriftDrop = MinChunksBetweenDriftDrops;
 
@@ -775,6 +807,7 @@ void AudioStream::Private::runTxLoop(std::stop_token stopToken, size_t chunkFram
     auto lastStatLog = startTime;
 
     std::vector<int16_t> chunk(chunkSamples);
+    std::vector<int16_t> nextChunk(chunkSamples);
 
     while (!stopToken.stop_requested() && !closing.load(std::memory_order_acquire)) {
         if (const auto now = std::chrono::steady_clock::now(); now - lastStatLog >= std::chrono::seconds(10)) {
@@ -794,34 +827,57 @@ void AudioStream::Private::runTxLoop(std::stop_token stopToken, size_t chunkFram
                 pollfd pfd{};
                 pfd.fd = wakeEventFd;
                 pfd.events = POLLIN;
-                const int rc = ::poll(&pfd, 1, 5);
+                const int rc = ::poll(&pfd, 1, activeBurst ? 10 : 250);
                 if (rc > 0 && (pfd.revents & POLLIN)) {
                     uint64_t drained = 0;
                     const ssize_t ignored = ::read(wakeEventFd, &drained, sizeof(drained));
                     (void)ignored;
                 }
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(activeBurst ? 2 : 20));
             }
             continue;
         }
 
-        // Server-side backlog is bounded; anything beyond ~40 ms is stale.
+        // Smooth server-side backlog trim: if more than ~120 ms accumulated (e.g. transport stall),
+        // crossfade the outgoing chunk into the latest audio rather than hard-cutting samples.
         if (avail > chunkSamples * MaxBufferedChunksBeforeTrim) {
-            ringBuffer.discard(avail - chunkSamples);
-            ++statTrimmed;
-        }
-
-        const size_t got = ringBuffer.read(chunk.data(), chunkSamples);
-        if (got < chunkSamples) {
-            continue;
+            const size_t gotFirst = ringBuffer.read(chunk.data(), chunkSamples);
+            const size_t excessAfterFirst = ringBuffer.available();
+            if (excessAfterFirst > chunkSamples * 3) {
+                const size_t wholeChunksToSkip = (excessAfterFirst / chunkSamples) - 2;
+                ringBuffer.discard(wholeChunksToSkip * chunkSamples);
+            }
+            const size_t gotSecond = ringBuffer.read(nextChunk.data(), chunkSamples);
+            if (gotFirst == chunkSamples && gotSecond == chunkSamples) {
+                AudioStream::crossfadeChunks(chunk.data(), nextChunk.data(), chunk.data(), chunkFrames, channels);
+                ++statTrimmed;
+            } else if (gotFirst < chunkSamples) {
+                continue;
+            }
+        } else {
+            const size_t got = ringBuffer.read(chunk.data(), chunkSamples);
+            if (got < chunkSamples) {
+                continue;
+            }
         }
 
         if (AudioStream::isChunkAudible(chunk.data(), chunkSamples)) {
             silentChunksRemaining = SilenceTailChunks;
+            activeBurst = true;
         } else if (silentChunksRemaining > 0) {
             --silentChunksRemaining;
+            if (silentChunksRemaining == 0) {
+                // End of audible burst: zero the final tail packet so client DAC rests at 0 DC,
+                // and clear stale clientDelayMs so the next playback burst starts cleanly.
+                std::fill(chunk.begin(), chunk.end(), int16_t(0));
+                activeBurst = false;
+                draining = false;
+                clientDelayMs.store(-1, std::memory_order_release);
+                inFlightBlocks.store(0, std::memory_order_release);
+            }
         } else {
+            activeBurst = false;
             continue;
         }
 
@@ -840,8 +896,7 @@ void AudioStream::Private::runTxLoop(std::stop_token stopToken, size_t chunkFram
             }
         }
 
-        // Client playout delay control (hysteresis). Dropping whole chunks is the only lever
-        // RDPSND gives us to shrink the Windows client's playout queue during continuous audio.
+        // Client playout delay safety net (hysteresis + click-free crossfade merge).
         const int delay = clientDelayMs.load(std::memory_order_acquire);
         if (delay > DelayHighWaterMs) {
             draining = true;
@@ -849,19 +904,20 @@ void AudioStream::Private::runTxLoop(std::stop_token stopToken, size_t chunkFram
             draining = false;
         }
         ++chunksSinceDriftDrop;
-        if (draining && chunksSinceDriftDrop > MinChunksBetweenDriftDrops) {
+        if (draining && chunksSinceDriftDrop > MinChunksBetweenDriftDrops && ringBuffer.available() >= chunkSamples) {
             int peak = 0;
             for (size_t i = 0; i < chunkSamples; ++i) {
                 peak = std::max(peak, std::abs(static_cast<int>(chunk[i])));
             }
             if (peak < QuietPeak || delay > DelayForceDropMs) {
-                chunksSinceDriftDrop = 0;
-                ++statDriftDrops;
-                // Assume one chunk less is queued until the next confirm refreshes the estimate.
-                const int chunkMs = static_cast<int>(chunkFrames * 1000 / std::max<uint32_t>(1, srcFormat.nSamplesPerSec));
-                int expected = delay;
-                clientDelayMs.compare_exchange_strong(expected, std::max(0, delay - chunkMs), std::memory_order_acq_rel);
-                continue;
+                if (ringBuffer.read(nextChunk.data(), chunkSamples) == chunkSamples) {
+                    AudioStream::crossfadeChunks(chunk.data(), nextChunk.data(), chunk.data(), chunkFrames, channels);
+                    chunksSinceDriftDrop = 0;
+                    ++statDriftDrops;
+                    const int chunkMs = static_cast<int>(chunkFrames * 1000 / std::max<uint32_t>(1, srcFormat.nSamplesPerSec));
+                    int expected = delay;
+                    clientDelayMs.compare_exchange_strong(expected, std::max(0, delay - chunkMs), std::memory_order_acq_rel);
+                }
             }
         }
 

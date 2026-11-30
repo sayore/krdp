@@ -78,6 +78,7 @@ public:
 
     static std::optional<uint16_t> selectBestClientFormat(const AUDIO_FORMAT *formats, uint16_t count);
     static bool isChunkAudible(const int16_t *samples, size_t sampleCount);
+    static void crossfadeChunks(const int16_t *first, const int16_t *second, int16_t *out, size_t frames, uint16_t channels);
 
 private:
     class Private;
