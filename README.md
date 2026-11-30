@@ -1,13 +1,41 @@
-# KRdp
+# KRdp — FOXCORE Hyper-V Enhanced Session & Wayland Additions
 
-> **Experimental Fork Notice (`foxcore/hyperv-vsock-enhanced-session`)**
+> **Experimental Fork (`foxcore/hyperv-vsock-enhanced-session`)**
 >
-> This branch is an **experimental** fork of [KDE/krdp](https://invent.kde.org/plasma/krdp) (GitHub mirror: [github.com/KDE/krdp](https://github.com/KDE/krdp)) adding native Linux `AF_VSOCK` (`hv_sock`), FreeRDP `VmConnectMode`, and an isolated in-band guest login greeter for **Microsoft Hyper-V Enhanced Session Mode** on KDE Plasma Wayland (without Xorg, XRDP, XFCE, autologin, or an exposed TCP port).
+> Native **Microsoft Hyper-V Enhanced Session Mode** for **KDE Plasma Wayland** (`AF_VSOCK` / `hv_sock` + FreeRDP `VmConnectMode` + isolated in-band PAM login greeter) — **no Xorg, no xrdp, no XFCE, no socat, and no exposed TCP port**.
 >
-> - Full English documentation (architecture, installation, CLI, authentication, benchmarks, rollback, and Qualification Matrix): [`tools/foxcore/README.md`](tools/foxcore/README.md)
-> - Security model, trust boundary, and vulnerability reporting: [`SECURITY.md`](SECURITY.md)
-> - Interactive Windows Hyper-V host acceptance test plan (**currently UNVERIFIED / Release-Blocker**): [`tools/foxcore/tests/host-vmconnect-acceptance.md`](tools/foxcore/tests/host-vmconnect-acceptance.md)
-> - Standard TCP/TLS/NLA KRdp behavior below remains unchanged.
+> Based on [KDE/krdp](https://invent.kde.org/plasma/krdp) (`Plasma/6.8`, v6.8.3). Standard TCP/TLS/NLA KRdp behavior remains intact.
+
+## What's Added Beyond Upstream KRdp
+
+- **Native `AF_VSOCK` & Hyper-V `VmConnectMode`:** Connects directly over `hv_sock` (peer CID `2` allowlist) with an isolated in-band Qt/RDPGFX login greeter (PAM authentication, Windows LCID → XKB layout & compose table, cross-connection rate limiting, session-owner binding).
+- **Native PipeWire Audio (`RDPSND` + `AUDIN`):** Pure `libpipewire-0.3` backend (zero PulseAudio dependency) exposing `Remote Audio (RDP)` and demand-driven `Remote Microphone (RDP)` in Plasma's volume control, bypassing FreeRDP 3.x's PCM sign-offset issue via `SendSamples2` (`SNDC_WAVE2`), preferring 44.1 kHz to match Windows client render rates, and using click-free crossfading.
+- **Bidirectional Image Clipboard (`CLIPRDR`):** Supports `PNG`, `CF_DIB`, and `CF_DIBV5` in both directions with 32 MiB wire / 64 MiB decoded RGBA limits and decompression-bomb checks.
+- **Multi-Monitor Support (up to 16 screens):** Negotiates `CS_MONITOR` and `MS-RDPEDISP` layouts, streams independent per-monitor H.264/Progressive RDPGFX surfaces, dynamically creates/positions KWin virtual outputs (`KRDP-Monitor-*`) when needed, and maps pointer input across screens.
+- **Low-Latency Video & Input Hardening:** Condition-variable wakeups in `VideoStream`, capped pre-encoder frame buffering, static high quality (`95`) default for `AF_VSOCK`, UTF-16 surrogate pair reassembly, and 100-cycle resize stress protection.
+
+## Current Qualification Status (Live Hyper-V VMConnect)
+
+| Feature | Status |
+|---|---|
+| Native `AF_VSOCK` + `VmConnectMode` + In-Band PAM Greeter | Verified live on Windows Hyper-V VMConnect |
+| Plasma Wayland desktop streaming, mouse/wheel, text & image clipboard | Verified live on Windows Hyper-V VMConnect |
+| PipeWire `RDPSND` audio output (44.1 kHz, Plasma volume control) | Verified live on Windows Hyper-V VMConnect (latest crossfade/quantum tuning awaits re-check) |
+| Multi-monitor (2+ screens), `AUDIN` mic, reconnect/negative soak | Unit/CTest-verified (`8/8` pass); full interactive Windows host acceptance pending |
+
+## Quick Start (Side-by-Side `/opt/foxcore-krdp` Install)
+
+```bash
+git clone -b foxcore/hyperv-vsock-enhanced-session https://github.com/sayore/krdp.git
+cd krdp
+./tools/foxcore/build.sh
+sudo ./tools/foxcore/install.sh
+systemctl --user restart app-org.kde.krdpserver-vsock.service
+```
+
+- Full documentation, CLI options, benchmarks, and rollback (`./tools/foxcore/rollback.sh`): [`tools/foxcore/README.md`](tools/foxcore/README.md)
+- Security model & trust boundaries: [`SECURITY.md`](SECURITY.md)
+- Interactive host acceptance checklist: [`tools/foxcore/tests/host-vmconnect-acceptance.md`](tools/foxcore/tests/host-vmconnect-acceptance.md)
 
 ---
 
