@@ -750,6 +750,12 @@ void RdpConnection::initialize()
     }
     freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1);
 
+    if (d->transportInfo.transport == Server::Transport::Vsock) {
+        // AF_VSOCK sockets are not IPPROTO_TCP; disable TCP keepalive setsockopt() calls
+        // that otherwise fail with EOPNOTSUPP and spam warnings on every connection.
+        freerdp_settings_set_bool(settings, FreeRDP_TcpKeepAlive, false);
+    }
+
     if (d->transportInfo.vmConnectMode) {
         // Hyper-V Enhanced Session over HvSocket (AF_VSOCK, host CID 2):
         // vmms.exe terminates TLS/CredSSP between vmconnect.exe and the host,
