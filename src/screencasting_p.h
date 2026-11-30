@@ -50,6 +50,8 @@ public:
     };
     Q_ENUM(CursorMode)
 
+    bool isAvailable() const;
+
     ScreencastingStream *createOutputStream(QScreen *screen, CursorMode mode);
     ScreencastingStream *createWorkspaceStream(CursorMode mode);
     ScreencastingStream *createRegionStream(QRect g, qreal scale, CursorMode mode);

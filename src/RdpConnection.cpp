@@ -26,6 +26,7 @@
 #endif
 
 #include <QHostAddress>
+#include <QMouseEvent>
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QTemporaryFile>
@@ -360,9 +361,31 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle, const Transpo
     d->displayControl = std::make_unique<DisplayControl>(this);
 
     connect(d->inputHandler.get(), &InputHandler::inputEvent, d->inBandGreeter.get(), [this](const std::shared_ptr<QInputEvent> &event) {
-        if (d->authState.load(std::memory_order_acquire) == AuthState::PendingInBandGreeter) {
-            d->inBandGreeter->handleInputEvent(event);
+        if (d->authState.load(std::memory_order_acquire) != AuthState::PendingInBandGreeter) {
+            return;
         }
+        if (event && event->type() == QEvent::MouseButtonPress) {
+            const auto monitors = d->videoStream->requestedMonitorLayout();
+            QPoint primaryOrigin(0, 0);
+            for (const auto &m : monitors) {
+                if (m.isPrimary) {
+                    primaryOrigin = m.geometry.topLeft();
+                    break;
+                }
+            }
+            if (!primaryOrigin.isNull()) {
+                const auto *me = static_cast<const QMouseEvent *>(event.get());
+                auto translated = std::make_shared<QMouseEvent>(me->type(),
+                                                                me->position() - QPointF(primaryOrigin),
+                                                                me->globalPosition(),
+                                                                me->button(),
+                                                                me->buttons(),
+                                                                me->modifiers());
+                d->inBandGreeter->handleInputEvent(translated);
+                return;
+            }
+        }
+        d->inBandGreeter->handleInputEvent(event);
     });
     connect(d->displayControl.get(), &DisplayControl::requestedScreenSizeChanged, d->inBandGreeter.get(), [this](const QSize &size) {
         if (d->authState.load(std::memory_order_acquire) == AuthState::PendingInBandGreeter) {
@@ -492,6 +515,13 @@ void RdpConnection::startInBandGreeter()
         const int h = static_cast<int>(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
         if (w >= 640 && h >= 480) {
             initialSize = QSize(w, h);
+        }
+        const auto monitors = d->videoStream->requestedMonitorLayout();
+        for (const auto &m : monitors) {
+            if (m.isPrimary && m.geometry.width() >= 640 && m.geometry.height() >= 480) {
+                initialSize = m.geometry.size();
+                break;
+            }
         }
         keyboardLayout = freerdp_settings_get_uint32(settings, FreeRDP_KeyboardLayout);
     }
@@ -999,6 +1029,36 @@ bool RdpConnection::onCapabilities()
     if (freerdp_settings_get_uint32(settings, FreeRDP_PointerCacheSize) <= 0) {
         qCWarning(KRDP) << "Client doesn't support pointer caching, aborting";
         return false;
+    }
+
+    const uint32_t monitorCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+    const auto *monitorDefs = reinterpret_cast<const rdpMonitor *>(freerdp_settings_get_pointer(settings, FreeRDP_MonitorDefArray));
+    if (monitorCount > 0 && monitorDefs) {
+        QList<RdpMonitor> clientMonitors;
+        clientMonitors.reserve(static_cast<qsizetype>(std::min<uint32_t>(monitorCount, 16u)));
+        for (uint32_t i = 0; i < std::min<uint32_t>(monitorCount, 16u); ++i) {
+            const auto &m = monitorDefs[i];
+            RdpMonitor mon;
+            mon.geometry = QRect(m.x, m.y, m.width, m.height);
+            mon.isPrimary = (m.is_primary != 0);
+            if (m.attributes.desktopScaleFactor >= 100 && m.attributes.desktopScaleFactor <= 500) {
+                mon.scale = static_cast<qreal>(m.attributes.desktopScaleFactor) / 100.0;
+            }
+            clientMonitors.push_back(mon);
+        }
+        const QList<RdpMonitor> normalized = VideoStream::normalizeMonitorLayout(clientMonitors);
+        if (!normalized.isEmpty()) {
+            const QRect bounds = VideoStream::monitorLayoutBoundingRect(normalized);
+            freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, static_cast<uint32_t>(bounds.width()));
+            freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, static_cast<uint32_t>(bounds.height()));
+            qCInfo(KRDP) << "Client negotiated" << normalized.size() << "monitor(s); bounding desktop=" << bounds.size();
+            QMetaObject::invokeMethod(
+                d->videoStream.get(),
+                [videoStream = d->videoStream.get(), normalized]() {
+                    videoStream->setRequestedMonitorLayout(normalized);
+                },
+                Qt::QueuedConnection);
+        }
     }
 
     qCInfo(KRDP) << "Peer capabilities negotiated: desktop=" << freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) << "x"

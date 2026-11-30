@@ -100,7 +100,10 @@ void PlasmaScreencastV1Session::start()
 void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
 {
     if (isStarted() && d->eiConnection) {
-        d->eiConnection->sendEvent(event, size(), {});
+        QSize targetSize = size();
+        QString targetMapping;
+        const auto mappedEvent = mapPointerEventToStream(event, targetSize, targetMapping);
+        d->eiConnection->sendEvent(mappedEvent, targetSize, targetMapping);
     }
 }
 }

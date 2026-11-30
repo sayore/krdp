@@ -65,6 +65,7 @@ public:
             if (mappingId) {
                 m_regions.insert(QString::fromUtf8(mappingId), region);
             }
+            m_allRegions.push_back(region);
         }
     }
 
@@ -81,8 +82,19 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] bool containsGlobalPoint(const QPointF &point) const
+    {
+        for (const auto &region : m_allRegions) {
+            if (region.rect.contains(point)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 private:
     QHash<QString, Region> m_regions;
+    QList<Region> m_allRegions;
 };
 
 EiConnection::EiConnection(int fd, QObject *parent)
@@ -202,7 +214,16 @@ void EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
                 QPointF{(streamPosition.x() / streamSize.width()) * region.rect.width(), (streamPosition.y() / streamSize.height()) * region.rect.height()};
             devicePosition = QPointF{region.rect.x() + logicalStreamPosition.x(), region.rect.y() + logicalStreamPosition.y()};
         } else {
-            pointerDevice = findPointerDeviceWithCapability(EI_DEVICE_CAP_POINTER_ABSOLUTE);
+            pointerDevice = nullptr;
+            for (const auto &candidate : m_pointerDevices) {
+                if (ei_device_has_capability(candidate->device(), EI_DEVICE_CAP_POINTER_ABSOLUTE) && candidate->containsGlobalPoint(me->position())) {
+                    pointerDevice = candidate.get();
+                    break;
+                }
+            }
+            if (!pointerDevice) {
+                pointerDevice = findPointerDeviceWithCapability(EI_DEVICE_CAP_POINTER_ABSOLUTE);
+            }
             if (!pointerDevice) {
                 qCWarning(KRDP) << "Mouse move event received but no absolute pointer device is available.";
                 return;

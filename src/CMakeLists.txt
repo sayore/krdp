@@ -12,6 +12,7 @@ if (BUILD_PLASMA_SESSION)
             ${Wayland_DATADIR}/wayland.xml
     )
     target_sources(KRdp PRIVATE screencasting.cpp PlasmaScreencastV1Session.cpp)
+    target_compile_definitions(KRdp PRIVATE WITH_PLASMA_SESSION)
 endif()
 
 target_sources(KRdp PRIVATE

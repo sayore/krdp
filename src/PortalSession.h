@@ -45,6 +45,9 @@ public:
      */
     void sendEvent(const std::shared_ptr<QEvent> &event) override;
 
+protected:
+    void onRequestedMonitorsChanged() override;
+
 private:
     void connectToEis();
 

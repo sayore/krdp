@@ -6,10 +6,13 @@
 
 #include <memory>
 
+#include <QList>
 #include <QObject>
 #include <QPoint>
+#include <QRect>
 #include <QRegion>
 #include <QSize>
+#include <QString>
 
 #include <PipeWireEncodedStream>
 #include <PipeWireSourceStream>
@@ -23,6 +26,22 @@ namespace KRdp
 
 class RdpConnection;
 class VideoStreamSurface;
+
+struct KRDP_EXPORT RdpMonitor {
+    QRect geometry;
+    qreal scale = 1.0;
+    bool isPrimary = false;
+
+    bool operator==(const RdpMonitor &other) const = default;
+};
+
+struct KRDP_EXPORT PipeWireStreamTarget {
+    quint32 nodeId = 0;
+    quint64 objectSerial = quint64(-1);
+    int fd = -1;
+    QRect geometry;
+    QString mappingId;
+};
 
 /**
  * A class that encapsulates an RdpGfx video stream.
@@ -89,7 +108,15 @@ public:
     void setAdaptiveQuality(bool enabled);
     void seedQuality(quint8 quality);
     void setRequestedSize(const QSize &size);
+    void setRequestedMonitorLayout(const QList<RdpMonitor> &monitors);
+    QList<RdpMonitor> requestedMonitorLayout() const;
+    Q_SIGNAL void requestedMonitorLayoutChanged(const QList<RdpMonitor> &monitors);
+
+    static QList<RdpMonitor> normalizeMonitorLayout(const QList<RdpMonitor> &monitors);
+    static QRect monitorLayoutBoundingRect(const QList<RdpMonitor> &monitors);
+
     void setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd = -1);
+    void setPipeWireSources(const QList<PipeWireStreamTarget> &sources);
     void onSessionAuthenticated();
 
     bool openChannel();
@@ -108,6 +135,7 @@ private:
 
     void onPacketReceived(const PipeWireEncodedStream::Packet &data);
     void onFrameReceived(const PipeWireFrame &frame);
+    void onSurfaceSizeChanged(int monitorIndex, const QSize &newSize);
     void setActiveEncodingMode(EncodingMode mode, bool forceSurfaceInit = false);
     std::optional<EncodingMode> activeEncodingMode() const;
     void setSize(const QSize &size);
@@ -115,7 +143,7 @@ private:
     void failVideoInitialization();
     void resetLocalSurfaceState();
     void destroySurface();
-    void performReset(QSize size);
+    void performReset(int triggerMonitorIndex, QSize triggerSize);
     bool hasInFlightCapacity() const;
     void sendFrame(const VideoFrame &frame);
     void sendFrameH264(const VideoFrame &frame);
