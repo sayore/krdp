@@ -24,7 +24,6 @@ public:
     ~ScreencastingStreamPrivate()
     {
         close();
-        q->deleteLater();
     }
 
     void zkde_screencast_stream_unstable_v1_created(uint32_t node) override
@@ -127,7 +126,7 @@ ScreencastingStream *Screencasting::createOutputStream(QScreen *screen, Screenca
         return nullptr;
     }
 
-    auto stream = new ScreencastingStream(this);
+    auto stream = new ScreencastingStream(nullptr);
     stream->setObjectName(screen->name());
     stream->d->init(d->stream_output(output, mode));
     stream->d->m_size = screen->virtualSize();
@@ -157,7 +156,7 @@ ScreencastingStream *Screencasting::createRegionStream(QRect g, qreal scale, Scr
     if (!d || !d->isActive()) {
         return nullptr;
     }
-    auto stream = new ScreencastingStream(this);
+    auto stream = new ScreencastingStream(nullptr);
     stream->d->init(d->stream_region(g.x(), g.y(), g.width(), g.height(), wl_fixed_from_double(scale), mode));
     stream->d->m_size = g.size();
     return stream;
@@ -168,7 +167,7 @@ ScreencastingStream *Screencasting::createVirtualMonitorStream(const QString &na
     if (!d || !d->isActive()) {
         return nullptr;
     }
-    auto stream = new ScreencastingStream(this);
+    auto stream = new ScreencastingStream(nullptr);
     stream->d->init(d->stream_virtual_output(name, resolution.width(), resolution.height(), wl_fixed_from_double(dpr), mode));
     stream->d->m_size = resolution;
     return stream;

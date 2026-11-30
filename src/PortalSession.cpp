@@ -101,10 +101,28 @@ public:
     explicit Private(PortalSession *qq)
         : q(qq)
     {
+        startupPublishTimer.setSingleShot(true);
+        startupPublishTimer.setInterval(300);
+        QObject::connect(&startupPublishTimer, &QTimer::timeout, q, [this]() {
+            publishCurrentStreams();
+            applyKScreenLayout();
+        });
+
+        kscreenLayoutTimer.setSingleShot(true);
+        kscreenLayoutTimer.setInterval(150);
+        QObject::connect(&kscreenLayoutTimer, &QTimer::timeout, q, [this]() {
+            runKScreenDoctorNow();
+        });
     }
 
     ~Private()
     {
+        startupPublishTimer.stop();
+        kscreenLayoutTimer.stop();
+#ifdef WITH_PLASMA_SESSION
+        extraMonitors.clear();
+        extraScreencasting.reset();
+#endif
         if (basePipeWireFd >= 0) {
             ::close(basePipeWireFd);
             basePipeWireFd = -1;
@@ -137,10 +155,13 @@ public:
 #endif
 
     std::unique_ptr<EiConnection> eiConnection;
+    QTimer startupPublishTimer;
+    QTimer kscreenLayoutTimer;
 
     void syncMonitorsAndPublish();
     void publishCurrentStreams();
     void applyKScreenLayout();
+    void runKScreenDoctorNow();
 };
 
 QString createHandleToken()
@@ -163,6 +184,13 @@ PortalSession::PortalSession()
 
 PortalSession::~PortalSession()
 {
+    d->startupPublishTimer.stop();
+    d->kscreenLayoutTimer.stop();
+#ifdef WITH_PLASMA_SESSION
+    d->extraMonitors.clear();
+    d->extraScreencasting.reset();
+#endif
+
     if (d->sessionPath.path().isEmpty()) {
         qCDebug(KRDP) << "No portal session to close (session was never created)";
         return;
@@ -413,8 +441,18 @@ void PortalSession::Private::syncMonitorsAndPublish()
                         QObject::connect(slot.stream.get(), &ScreencastingStream::created, q, [this, k](quint32 nid) {
                             if (static_cast<size_t>(k) < extraMonitors.size()) {
                                 extraMonitors[static_cast<size_t>(k)].nodeId = nid;
-                                publishCurrentStreams();
-                                applyKScreenLayout();
+                                bool allReady = true;
+                                for (const auto &em : extraMonitors) {
+                                    if (em.nodeId == 0) {
+                                        allReady = false;
+                                        break;
+                                    }
+                                }
+                                if (allReady) {
+                                    startupPublishTimer.stop();
+                                    publishCurrentStreams();
+                                    applyKScreenLayout();
+                                }
                             }
                         });
                     }
@@ -424,6 +462,20 @@ void PortalSession::Private::syncMonitorsAndPublish()
             qCInfo(KRDP) << "Client requested" << wanted.size() << "monitors on a" << hostCount
                          << "-monitor host, but zkde_screencast_unstable_v1 is unavailable for creating virtual screens";
         }
+    }
+
+    // If we just created extra virtual monitors that haven't emitted created(nodeId) yet,
+    // wait briefly (typically ~10 ms; 300 ms fallback cap) so all screens start together cleanly.
+    bool waitingForExtra = false;
+    for (const auto &em : extraMonitors) {
+        if (em.stream && em.nodeId == 0) {
+            waitingForExtra = true;
+            break;
+        }
+    }
+    if (waitingForExtra) {
+        startupPublishTimer.start();
+        return;
     }
 #endif
 
@@ -526,29 +578,53 @@ void PortalSession::Private::applyKScreenLayout()
     if (wanted.size() <= 1 || !qGuiApp) {
         return;
     }
+    kscreenLayoutTimer.start();
+}
 
-    // Give KWin a brief moment to register newly created virtual outputs before positioning them.
-    QTimer::singleShot(150, q, [this]() {
-        const QList<RdpMonitor> currentWanted = q->requestedMonitors();
-        const auto screens = qGuiApp ? qGuiApp->screens() : QList<QScreen *>{};
-        if (currentWanted.size() <= 1 || screens.size() <= 1) {
-            return;
+void PortalSession::Private::runKScreenDoctorNow()
+{
+    const QList<RdpMonitor> currentWanted = q->requestedMonitors();
+    const auto screens = qGuiApp ? qGuiApp->screens() : QList<QScreen *>{};
+    if (currentWanted.size() <= 1 || screens.size() <= 1) {
+        return;
+    }
+
+    // Separate native/DRM host outputs (e.g. Virtual-1) from dynamically created KRDP-Monitor-* outputs
+    // so each screen is placed at its exact intended monitor coordinate.
+    QList<QScreen *> hostScreens;
+    for (QScreen *scr : screens) {
+        if (scr && !scr->name().contains(u"KRDP-Monitor-"_s, Qt::CaseInsensitive)) {
+            hostScreens.push_back(scr);
         }
-        QStringList args;
-        for (qsizetype i = 0; i < std::min<qsizetype>(currentWanted.size(), screens.size()); ++i) {
-            const QScreen *scr = screens[i];
-            if (!scr || scr->name().isEmpty()) {
-                continue;
+    }
+
+    QStringList args;
+    for (qsizetype i = 0; i < std::min<qsizetype>(hostScreens.size(), currentWanted.size()); ++i) {
+        const QRect &g = currentWanted[i].geometry;
+        args << u"output.%1.position.%2,%3"_s.arg(hostScreens[i]->name()).arg(g.x()).arg(g.y());
+    }
+
+#ifdef WITH_PLASMA_SESSION
+    for (size_t k = 0; k < extraMonitors.size(); ++k) {
+        const qsizetype wantedIdx = static_cast<qsizetype>(portalStreams.size()) + static_cast<qsizetype>(k);
+        if (wantedIdx >= currentWanted.size()) {
+            break;
+        }
+        for (QScreen *scr : screens) {
+            if (scr && scr->name().contains(extraMonitors[k].name, Qt::CaseInsensitive)) {
+                const QRect &g = currentWanted[wantedIdx].geometry;
+                args << u"output.%1.position.%2,%3"_s.arg(scr->name()).arg(g.x()).arg(g.y());
+                break;
             }
-            const QRect &g = currentWanted[i].geometry;
-            args << u"output.%1.position.%2,%3"_s.arg(scr->name()).arg(g.x()).arg(g.y());
         }
-        if (!args.isEmpty()) {
-            auto *proc = new QProcess(q);
-            QObject::connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
-            proc->start(u"kscreen-doctor"_s, args);
-        }
-    });
+    }
+#endif
+
+    if (!args.isEmpty()) {
+        auto *proc = new QProcess(q);
+        QObject::connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+        proc->start(u"kscreen-doctor"_s, args);
+    }
 }
 
 void PortalSession::onSessionClosed()

@@ -62,6 +62,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
         encodedStream->setMaxPendingFrames(4);
         if (requestedSize.isValid()) {
             encodedStream->setRequestedSize(requestedSize);
+            if (size.isEmpty()) {
+                size = requestedSize;
+            }
         }
 
         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::newPacket, this, [this](const auto &packet) {
@@ -152,10 +155,10 @@ void VideoStreamSurface::setStreamingEnabled(bool enabled)
         if (enabled && nodeId != 0) {
             if (encodedStream->state() == PipeWireBaseEncodedStream::Paused) {
                 encodedStream->resume();
-            } else {
+            } else if (!encodedStream->isActive() && encodedStream->state() == PipeWireBaseEncodedStream::Idle) {
                 encodedStream->start();
             }
-        } else {
+        } else if (!enabled) {
             encodedStream->pause();
         }
     }
@@ -238,9 +241,17 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
 
 void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &data)
 {
+    const QSize effectiveSize = !size.isEmpty() ? size : requestedSize;
+    if (effectiveSize.isEmpty()) {
+        return;
+    }
+    if (data.isKeyFrame() && !data.data().isEmpty()) {
+        lastKeyFrameData = data.data();
+        lastKeyFrameSize = effectiveSize;
+    }
     VideoFrame frameData;
     frameData.monitorIndex = monitorIndex;
-    frameData.size = size;
+    frameData.size = effectiveSize;
     frameData.data = data.data();
     frameData.isKeyFrame = data.isKeyFrame();
     queueFrame(frameData);

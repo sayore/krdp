@@ -52,6 +52,8 @@ public:
     Surface surface;
     QSize size;
     QSize requestedSize;
+    QByteArray lastKeyFrameData;
+    QSize lastKeyFrameSize;
     quint8 lastQuality = 100;
     bool awaitingH264KeyFrame = false;
     std::atomic<bool> pendingReset{true};
