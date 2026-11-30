@@ -135,8 +135,7 @@ void EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
         return nullptr;
     };
 
-    const auto findPointerDeviceForMappingId =
-        [this](const QString &mappingId) -> std::optional<std::pair<EisPointerDevice *, EisPointerDevice::Region>> {
+    const auto findPointerDeviceForMappingId = [this](const QString &mappingId) -> std::optional<std::pair<EisPointerDevice *, EisPointerDevice::Region>> {
         for (const auto &pointerDevice : m_pointerDevices) {
             const auto region = pointerDevice->regionForMapping(mappingId);
             if (region.has_value()) {
@@ -204,6 +203,10 @@ void EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
             devicePosition = QPointF{region.rect.x() + logicalStreamPosition.x(), region.rect.y() + logicalStreamPosition.y()};
         } else {
             pointerDevice = findPointerDeviceWithCapability(EI_DEVICE_CAP_POINTER_ABSOLUTE);
+            if (!pointerDevice) {
+                qCWarning(KRDP) << "Mouse move event received but no absolute pointer device is available.";
+                return;
+            }
             devicePosition = me->position();
         }
 
