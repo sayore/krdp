@@ -7567,7 +7567,7 @@ index 109f194..bccb8c9 100644
  }
  }
 diff --git a/src/PortalSession.cpp b/src/PortalSession.cpp
-index 4c15f2a..8002869 100644
+index 4c15f2a..08255d2 100644
 --- a/src/PortalSession.cpp
 +++ b/src/PortalSession.cpp
 @@ -5,7 +5,11 @@
@@ -7592,17 +7592,35 @@ index 4c15f2a..8002869 100644
  #include "xdp_dbus_remotedesktop_interface.h"
  #include "xdp_dbus_screencast_interface.h"
  
-@@ -91,6 +98,20 @@ void PortalRequest::onFinished(uint code, const QVariantMap &result)
+@@ -91,6 +98,38 @@ void PortalRequest::onFinished(uint code, const QVariantMap &result)
  class KRDP_NO_EXPORT PortalSession::Private
  {
  public:
 +    explicit Private(PortalSession *qq)
 +        : q(qq)
 +    {
++        startupPublishTimer.setSingleShot(true);
++        startupPublishTimer.setInterval(300);
++        QObject::connect(&startupPublishTimer, &QTimer::timeout, q, [this]() {
++            publishCurrentStreams();
++            applyKScreenLayout();
++        });
++
++        kscreenLayoutTimer.setSingleShot(true);
++        kscreenLayoutTimer.setInterval(150);
++        QObject::connect(&kscreenLayoutTimer, &QTimer::timeout, q, [this]() {
++            runKScreenDoctorNow();
++        });
 +    }
 +
 +    ~Private()
 +    {
++        startupPublishTimer.stop();
++        kscreenLayoutTimer.stop();
++#ifdef WITH_PLASMA_SESSION
++        extraMonitors.clear();
++        extraScreencasting.reset();
++#endif
 +        if (basePipeWireFd >= 0) {
 +            ::close(basePipeWireFd);
 +            basePipeWireFd = -1;
@@ -7613,7 +7631,7 @@ index 4c15f2a..8002869 100644
      Server *server = nullptr;
  
      std::unique_ptr<OrgFreedesktopPortalRemoteDesktopInterface> remoteInterface;
-@@ -99,7 +120,27 @@ public:
+@@ -99,7 +138,30 @@ public:
      QDBusObjectPath sessionPath;
      QString mappingId;
  
@@ -7634,14 +7652,17 @@ index 4c15f2a..8002869 100644
 +#endif
 +
      std::unique_ptr<EiConnection> eiConnection;
++    QTimer startupPublishTimer;
++    QTimer kscreenLayoutTimer;
 +
 +    void syncMonitorsAndPublish();
 +    void publishCurrentStreams();
 +    void applyKScreenLayout();
++    void runKScreenDoctorNow();
  };
  
  QString createHandleToken()
-@@ -109,7 +150,7 @@ QString createHandleToken()
+@@ -109,7 +171,7 @@ QString createHandleToken()
  
  PortalSession::PortalSession()
      : AbstractSession()
@@ -7650,7 +7671,21 @@ index 4c15f2a..8002869 100644
  {
      d->remoteInterface = std::make_unique<OrgFreedesktopPortalRemoteDesktopInterface>(dbusService, dbusPath, QDBusConnection::sessionBus());
      d->screencastInterface = std::make_unique<OrgFreedesktopPortalScreenCastInterface>(dbusService, dbusPath, QDBusConnection::sessionBus());
-@@ -149,7 +190,17 @@ void PortalSession::start()
+@@ -122,6 +184,13 @@ PortalSession::PortalSession()
+ 
+ PortalSession::~PortalSession()
+ {
++    d->startupPublishTimer.stop();
++    d->kscreenLayoutTimer.stop();
++#ifdef WITH_PLASMA_SESSION
++    d->extraMonitors.clear();
++    d->extraScreencasting.reset();
++#endif
++
+     if (d->sessionPath.path().isEmpty()) {
+         qCDebug(KRDP) << "No portal session to close (session was never created)";
+         return;
+@@ -149,7 +218,17 @@ void PortalSession::start()
  void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
  {
      if (isStarted() && d->eiConnection) {
@@ -7669,7 +7704,7 @@ index 4c15f2a..8002869 100644
      }
  }
  
-@@ -202,8 +253,10 @@ void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
+@@ -202,8 +281,10 @@ void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
      if (virtualMonitor()) {
          parameters = {{QStringLiteral("types"), 4u}}; // VIRTUAL
      } else {
@@ -7681,7 +7716,7 @@ index 4c15f2a..8002869 100644
      }
      parameters[QStringLiteral("cursor_mode")] = 4u; // Metadata
  
-@@ -257,28 +310,20 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
+@@ -257,28 +338,20 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
      connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, streams](QDBusPendingCallWatcher *watcher) {
          auto reply = QDBusReply<QDBusUnixFileDescriptor>(*watcher);
          if (reply.isValid()) {
@@ -7694,12 +7729,12 @@ index 4c15f2a..8002869 100644
 +                ::close(d->basePipeWireFd);
              }
 -            auto stream = streams.at(streamIndex);
+-
+-            setLogicalSize(qdbus_cast<QSize>(stream.map.value(u"size"_s)));
+-            d->mappingId = stream.map.value(u"mapping_id"_s).toString();
 +            d->basePipeWireFd = reply.value().takeFileDescriptor();
 +            d->portalStreams = streams;
  
--            setLogicalSize(qdbus_cast<QSize>(stream.map.value(u"size"_s)));
--            d->mappingId = stream.map.value(u"mapping_id"_s).toString();
--
 -            auto fd = reply.value();
 -            setNodeId(stream.nodeId);
 -            setPipeWireFd(fd.takeFileDescriptor());
@@ -7716,7 +7751,7 @@ index 4c15f2a..8002869 100644
          } else {
              qCWarning(KRDP) << "Could not open pipewire remote";
              Q_EMIT error();
-@@ -289,6 +334,223 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
+@@ -289,6 +362,271 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
      connectToEis();
  }
  
@@ -7799,8 +7834,18 @@ index 4c15f2a..8002869 100644
 +                        QObject::connect(slot.stream.get(), &ScreencastingStream::created, q, [this, k](quint32 nid) {
 +                            if (static_cast<size_t>(k) < extraMonitors.size()) {
 +                                extraMonitors[static_cast<size_t>(k)].nodeId = nid;
-+                                publishCurrentStreams();
-+                                applyKScreenLayout();
++                                bool allReady = true;
++                                for (const auto &em : extraMonitors) {
++                                    if (em.nodeId == 0) {
++                                        allReady = false;
++                                        break;
++                                    }
++                                }
++                                if (allReady) {
++                                    startupPublishTimer.stop();
++                                    publishCurrentStreams();
++                                    applyKScreenLayout();
++                                }
 +                            }
 +                        });
 +                    }
@@ -7810,6 +7855,20 @@ index 4c15f2a..8002869 100644
 +            qCInfo(KRDP) << "Client requested" << wanted.size() << "monitors on a" << hostCount
 +                         << "-monitor host, but zkde_screencast_unstable_v1 is unavailable for creating virtual screens";
 +        }
++    }
++
++    // If we just created extra virtual monitors that haven't emitted created(nodeId) yet,
++    // wait briefly (typically ~10 ms; 300 ms fallback cap) so all screens start together cleanly.
++    bool waitingForExtra = false;
++    for (const auto &em : extraMonitors) {
++        if (em.stream && em.nodeId == 0) {
++            waitingForExtra = true;
++            break;
++        }
++    }
++    if (waitingForExtra) {
++        startupPublishTimer.start();
++        return;
 +    }
 +#endif
 +
@@ -7912,29 +7971,53 @@ index 4c15f2a..8002869 100644
 +    if (wanted.size() <= 1 || !qGuiApp) {
 +        return;
 +    }
++    kscreenLayoutTimer.start();
++}
 +
-+    // Give KWin a brief moment to register newly created virtual outputs before positioning them.
-+    QTimer::singleShot(150, q, [this]() {
-+        const QList<RdpMonitor> currentWanted = q->requestedMonitors();
-+        const auto screens = qGuiApp ? qGuiApp->screens() : QList<QScreen *>{};
-+        if (currentWanted.size() <= 1 || screens.size() <= 1) {
-+            return;
++void PortalSession::Private::runKScreenDoctorNow()
++{
++    const QList<RdpMonitor> currentWanted = q->requestedMonitors();
++    const auto screens = qGuiApp ? qGuiApp->screens() : QList<QScreen *>{};
++    if (currentWanted.size() <= 1 || screens.size() <= 1) {
++        return;
++    }
++
++    // Separate native/DRM host outputs (e.g. Virtual-1) from dynamically created KRDP-Monitor-* outputs
++    // so each screen is placed at its exact intended monitor coordinate.
++    QList<QScreen *> hostScreens;
++    for (QScreen *scr : screens) {
++        if (scr && !scr->name().contains(u"KRDP-Monitor-"_s, Qt::CaseInsensitive)) {
++            hostScreens.push_back(scr);
 +        }
-+        QStringList args;
-+        for (qsizetype i = 0; i < std::min<qsizetype>(currentWanted.size(), screens.size()); ++i) {
-+            const QScreen *scr = screens[i];
-+            if (!scr || scr->name().isEmpty()) {
-+                continue;
++    }
++
++    QStringList args;
++    for (qsizetype i = 0; i < std::min<qsizetype>(hostScreens.size(), currentWanted.size()); ++i) {
++        const QRect &g = currentWanted[i].geometry;
++        args << u"output.%1.position.%2,%3"_s.arg(hostScreens[i]->name()).arg(g.x()).arg(g.y());
++    }
++
++#ifdef WITH_PLASMA_SESSION
++    for (size_t k = 0; k < extraMonitors.size(); ++k) {
++        const qsizetype wantedIdx = static_cast<qsizetype>(portalStreams.size()) + static_cast<qsizetype>(k);
++        if (wantedIdx >= currentWanted.size()) {
++            break;
++        }
++        for (QScreen *scr : screens) {
++            if (scr && scr->name().contains(extraMonitors[k].name, Qt::CaseInsensitive)) {
++                const QRect &g = currentWanted[wantedIdx].geometry;
++                args << u"output.%1.position.%2,%3"_s.arg(scr->name()).arg(g.x()).arg(g.y());
++                break;
 +            }
-+            const QRect &g = currentWanted[i].geometry;
-+            args << u"output.%1.position.%2,%3"_s.arg(scr->name()).arg(g.x()).arg(g.y());
 +        }
-+        if (!args.isEmpty()) {
-+            auto *proc = new QProcess(q);
-+            QObject::connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
-+            proc->start(u"kscreen-doctor"_s, args);
-+        }
-+    });
++    }
++#endif
++
++    if (!args.isEmpty()) {
++        auto *proc = new QProcess(q);
++        QObject::connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
++        proc->start(u"kscreen-doctor"_s, args);
++    }
 +}
 +
  void PortalSession::onSessionClosed()
@@ -9511,10 +9594,10 @@ index 19a5cca..3ea8564 100644
       * When was this frame presented.
       */
 diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
-index 558a518..1491a26 100644
+index 558a518..7572c6f 100644
 --- a/src/VideoStream.cpp
 +++ b/src/VideoStream.cpp
-@@ -14,10 +14,12 @@
+@@ -14,10 +14,13 @@
  #include <array>
  #include <atomic>
  #include <cmath>
@@ -9523,11 +9606,12 @@ index 558a518..1491a26 100644
  #include <mutex>
  #include <optional>
  #include <thread>
++#include <unistd.h>
 +#include <vector>
  
  #include <QDateTime>
  #include <QQueue>
-@@ -148,27 +150,41 @@ public:
+@@ -148,27 +151,41 @@ public:
      using ProgressiveContextPtr = std::unique_ptr<PROGRESSIVE_CONTEXT, decltype(&progressive_context_free)>;
  
      RdpConnection *session;
@@ -9574,7 +9658,7 @@ index 558a518..1491a26 100644
      std::atomic_int requestedFrameRate = 60;
      std::atomic<qsizetype> maxInFlight{MaximumInFlightFrames}; // recomputed from RTT on rttChanged
      // Producer-rate estimate for window sizing (see VideoStream::effectiveProducerFps()).
-@@ -189,6 +205,101 @@ public:
+@@ -189,6 +206,101 @@ public:
      clk::system_clock::time_point lastQualityUpdate;
  };
  
@@ -9676,7 +9760,7 @@ index 558a518..1491a26 100644
  static QString encodingModeName(VideoStream::EncodingMode mode)
  {
      switch (mode) {
-@@ -250,12 +361,22 @@ VideoStream::VideoStream(RdpConnection *session)
+@@ -250,12 +362,22 @@ VideoStream::VideoStream(RdpConnection *session)
      , d(std::make_unique<Private>())
  {
      d->session = session;
@@ -9702,7 +9786,7 @@ index 558a518..1491a26 100644
          return;
      }
  
-@@ -263,17 +384,46 @@ void VideoStream::setActiveEncodingMode(EncodingMode mode)
+@@ -263,17 +385,46 @@ void VideoStream::setActiveEncodingMode(EncodingMode mode)
          std::lock_guard lock(d->frameQueueMutex);
          d->frameQueue.clear();
      }
@@ -9753,7 +9837,7 @@ index 558a518..1491a26 100644
      Q_EMIT sizeChanged(newSize);
  }
  
-@@ -326,7 +476,7 @@ bool VideoStream::initialize()
+@@ -326,7 +477,7 @@ bool VideoStream::initialize()
  
      // Clients like mstsc only send a monitor layout when their window changes, so start
      // from the desktop size the client asked for when connecting.
@@ -9762,7 +9846,7 @@ index 558a518..1491a26 100644
          auto settings = d->session->rdpPeerContext()->settings;
          const QSize clientSize(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
          if (!clientSize.isEmpty()) {
-@@ -334,71 +484,127 @@ bool VideoStream::initialize()
+@@ -334,71 +485,127 @@ bool VideoStream::initialize()
          }
      }
  
@@ -9785,9 +9869,9 @@ index 558a518..1491a26 100644
 +                d->frameQueueCv.wait_for(lock, std::chrono::milliseconds(10), [&]() {
 +                    return token.stop_requested() || d->closing.load(std::memory_order_acquire) || d->capsConfirmed.load(std::memory_order_acquire);
 +                });
-                 continue;
-             }
- 
++                continue;
++            }
++
 +            if (!hasInFlightCapacity()) {
 +                bool hasQueued = false;
 +                {
@@ -9817,11 +9901,11 @@ index 558a518..1491a26 100644
 +                d->frameQueueCv.wait_for(lock, std::chrono::milliseconds(5), [&]() {
 +                    return token.stop_requested() || d->closing.load(std::memory_order_acquire) || hasInFlightCapacity();
 +                });
-+                continue;
-+            }
+                 continue;
+             }
 +            d->inFlightBlockedSince = {};
 +            d->stallWarningLogged = false;
-+
+ 
              VideoFrame nextFrame;
              {
                  std::unique_lock lock(d->frameQueueMutex);
@@ -9914,7 +9998,7 @@ index 558a518..1491a26 100644
      d->initialized = false;
  
      Q_EMIT closed();
-@@ -406,49 +612,59 @@ void VideoStream::close()
+@@ -406,49 +613,59 @@ void VideoStream::close()
  
  void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
  {
@@ -9986,7 +10070,7 @@ index 558a518..1491a26 100644
      Q_EMIT enabledChanged();
  }
  
-@@ -459,12 +675,16 @@ void VideoStream::setStreamingEnabled(bool enabled)
+@@ -459,12 +676,16 @@ void VideoStream::setStreamingEnabled(bool enabled)
      }
  
      d->streamingEnabled = enabled;
@@ -10005,7 +10089,7 @@ index 558a518..1491a26 100644
  }
  
  void VideoStream::setVideoQuality(quint8 quality)
-@@ -488,7 +708,7 @@ void VideoStream::setAdaptiveQuality(bool enabled)
+@@ -488,7 +709,7 @@ void VideoStream::setAdaptiveQuality(bool enabled)
  
  void VideoStream::seedQuality(quint8 quality)
  {
@@ -10014,14 +10098,13 @@ index 558a518..1491a26 100644
          return;
      }
      const quint8 hi = std::max<quint8>(d->qualityCap, quint8(MinAdaptiveQuality));
-@@ -496,37 +716,198 @@ void VideoStream::seedQuality(quint8 quality)
+@@ -496,37 +717,227 @@ void VideoStream::seedQuality(quint8 quality)
      applyQuality();
  }
  
 -void VideoStream::setRequestedSize(const QSize &size)
 +void VideoStream::setRequestedSize(const QSize &rawSize)
- {
--    d->surface->setRequestedSize(size);
++{
 +    if (rawSize.isEmpty()) {
 +        return;
 +    }
@@ -10092,7 +10175,8 @@ index 558a518..1491a26 100644
 +}
 +
 +QList<RdpMonitor> VideoStream::requestedMonitorLayout() const
-+{
+ {
+-    d->surface->setRequestedSize(size);
 +    std::lock_guard lock(d->monitorLayoutMutex);
 +    return d->requestedMonitors;
  }
@@ -10161,14 +10245,43 @@ index 558a518..1491a26 100644
 +        surf.monitorIndex = static_cast<int>(i);
 +        surf.outputOrigin = sources[i].geometry.topLeft();
 +        if (!sources[i].geometry.size().isEmpty()) {
-+            surf.setRequestedSize(sources[i].geometry.size());
++            surf.requestedSize = sources[i].geometry.size();
++            if (surf.size.isEmpty()) {
++                surf.size = sources[i].geometry.size();
++            }
 +        }
 +        surf.pendingReset.store(true, std::memory_order_release);
-+        if (d->session->isAuthenticated() && mode.has_value()) {
-+            surf.setActiveEncodingMode(*mode, d->quality, d->requestedFrameRate.load());
++
++        // If this surface is already actively streaming the exact same PipeWire node, keep its
++        // live encoder running seamlessly rather than tearing down or double-starting it!
++        const bool sameActiveNode = (sources[i].nodeId != 0 && surf.nodeId == sources[i].nodeId && (surf.encodedStream || surf.sourceStream));
++        if (sameActiveNode) {
++            if (sources[i].fd >= 0 && sources[i].fd != surf.pipeWireFd) {
++                ::close(sources[i].fd);
++            }
++            if (!sources[i].geometry.size().isEmpty()) {
++                surf.setRequestedSize(sources[i].geometry.size());
++            }
++            surf.setStreamingEnabled(d->streamingEnabled);
++            continue;
 +        }
-+        surf.setPipeWireSource(sources[i].nodeId, sources[i].objectSerial, sources[i].fd);
-+        surf.setStreamingEnabled(d->streamingEnabled);
++
++        if (surf.pipeWireFd >= 0 && surf.pipeWireFd != sources[i].fd) {
++            ::close(surf.pipeWireFd);
++        }
++        surf.nodeId = sources[i].nodeId;
++        surf.objectSerial = sources[i].objectSerial;
++        surf.pipeWireFd = sources[i].fd;
++        surf.lastKeyFrameData.clear();
++        surf.lastKeyFrameSize = {};
++
++        if (d->session->isAuthenticated() && mode.has_value()) {
++            // setActiveEncodingMode configures objectSerial/nodeId/dup(pipeWireFd) and starts once if streamingEnabled.
++            surf.setActiveEncodingMode(*mode, d->quality, d->requestedFrameRate.load());
++        } else {
++            surf.setPipeWireSource(sources[i].nodeId, sources[i].objectSerial, sources[i].fd);
++            surf.setStreamingEnabled(d->streamingEnabled);
++        }
 +    }
 +
 +    qCInfo(KRDP) << "Configured" << sources.size() << "multi-monitor PipeWire video stream(s)";
@@ -10228,7 +10341,7 @@ index 558a518..1491a26 100644
      }
  
      auto capsSets = capsAdvertise->capsSets;
-@@ -535,7 +916,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -535,7 +946,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
      std::vector<RdpCapsInformation> capsInformation;
      capsInformation.reserve(count);
  
@@ -10237,7 +10350,7 @@ index 558a518..1491a26 100644
      for (int i = 0; i < count; ++i) {
          auto set = capsSets[i];
  
-@@ -568,8 +949,8 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -568,8 +979,8 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
              break;
          }
  
@@ -10248,7 +10361,7 @@ index 558a518..1491a26 100644
  
          capsInformation.push_back(caps);
      }
-@@ -589,64 +970,123 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -589,64 +1000,123 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
          return CHANNEL_RC_INITIALIZATION_ERROR;
      }
  
@@ -10366,14 +10479,14 @@ index 558a518..1491a26 100644
 +                ++itr;
 +            }
 +        }
-+
+ 
+-    d->pendingFrames.erase(itr);
 +        if (erasedCount == 0) {
 +            qCWarning(KRDP) << "Got frame acknowledge for an unknown frame:" << id << "(queueDepth=" << frameAcknowledge->queueDepth
 +                            << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded << ")";
 +            return CHANNEL_RC_OK;
 +        }
  
--    d->pendingFrames.erase(itr);
 +        d->acksReceived++;
 +        if (d->acksReceived <= 10) {
 +            qCInfo(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
@@ -10385,7 +10498,7 @@ index 558a518..1491a26 100644
 +                          << "pendingRemaining=" << d->pendingFrames.size();
 +        }
 +    }
- 
++
 +    d->frameQueueCv.notify_one();
      return CHANNEL_RC_OK;
  }
@@ -10403,7 +10516,7 @@ index 558a518..1491a26 100644
  }
  
  bool VideoStream::openChannel()
-@@ -667,98 +1107,353 @@ bool VideoStream::openChannel()
+@@ -667,98 +1137,365 @@ bool VideoStream::openChannel()
      return true;
  }
  
@@ -10515,19 +10628,7 @@ index 558a518..1491a26 100644
 +            qCWarning(KRDP) << "Failed to reset progressive codec context";
 +        }
 +    }
- 
--    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
--    resetGraphicsPdu.width = newSize.width();
--    resetGraphicsPdu.height = newSize.height();
--    resetGraphicsPdu.monitorCount = 1;
--
--    MONITOR_DEF monitor = {};
--    monitor.left = 0;
--    monitor.right = newSize.width();
--    monitor.top = 0;
--    monitor.bottom = newSize.height();
--    monitor.flags = MONITOR_PRIMARY;
--    resetGraphicsPdu.monitorDefArray = &monitor;
++
 +    // Case 1: Multi-surface authenticated desktop streaming (one PipeWire stream + RDPGFX surface per monitor).
 +    if (authenticated && d->surfaces.size() > 1) {
 +        QList<RdpMonitor> rawLayout;
@@ -10553,7 +10654,19 @@ index 558a518..1491a26 100644
 +            qCWarning(KRDP) << "Invalid multi-monitor layout for ResetGraphics";
 +            return;
 +        }
-+
+ 
+-    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
+-    resetGraphicsPdu.width = newSize.width();
+-    resetGraphicsPdu.height = newSize.height();
+-    resetGraphicsPdu.monitorCount = 1;
+-
+-    MONITOR_DEF monitor = {};
+-    monitor.left = 0;
+-    monitor.right = newSize.width();
+-    monitor.top = 0;
+-    monitor.bottom = newSize.height();
+-    monitor.flags = MONITOR_PRIMARY;
+-    resetGraphicsPdu.monitorDefArray = &monitor;
 +        std::vector<MONITOR_DEF> monitorDefs(static_cast<size_t>(layout.size()));
 +        for (qsizetype i = 0; i < layout.size(); ++i) {
 +            const QRect &g = layout[i].geometry;
@@ -10623,6 +10736,18 @@ index 558a518..1491a26 100644
 +            }
 +
 +            surfObj.awaitingH264KeyFrame = (mode == EncodingMode::H264);
++
++            // Replay cached IDR keyframe for sibling monitors whose screen is currently static
++            // so ResetGraphics immediately paints all monitors instead of leaving static ones black.
++            if (mode == EncodingMode::H264 && static_cast<int>(i) != triggerMonitorIndex && !surfObj.lastKeyFrameData.isEmpty()
++                && surfObj.lastKeyFrameSize == g.size()) {
++                VideoFrame replayFrame;
++                replayFrame.monitorIndex = static_cast<int>(i);
++                replayFrame.size = g.size();
++                replayFrame.data = surfObj.lastKeyFrameData;
++                replayFrame.isKeyFrame = true;
++                sendFrameH264(replayFrame);
++            }
 +        }
 +
 +        qCInfo(KRDP) << "RDPGFX multi-monitor reset complete: monitors=" << layout.size() << "bounds=" << bounds.size()
@@ -10806,7 +10931,7 @@ index 558a518..1491a26 100644
      mapSurfaceToOutputPdu.outputOriginX = 0;
      mapSurfaceToOutputPdu.outputOriginY = 0;
      mapSurfaceToOutputPdu.surfaceId = surfaceId;
-@@ -766,7 +1461,13 @@ void VideoStream::performReset(QSize newSize)
+@@ -766,7 +1503,13 @@ void VideoStream::performReset(QSize newSize)
      if (status != CHANNEL_RC_OK) {
          qCWarning(KRDP) << "MapSurfaceToOutput failed" << status << "surface" << surfaceId;
          destroySurface();
@@ -10820,7 +10945,7 @@ index 558a518..1491a26 100644
  }
  
  double VideoStream::effectiveProducerFps()
-@@ -842,7 +1543,7 @@ void VideoStream::updateInFlightWindow()
+@@ -842,7 +1585,7 @@ void VideoStream::updateInFlightWindow()
  
  void VideoStream::updateAdaptiveQuality()
  {
@@ -10829,7 +10954,7 @@ index 558a518..1491a26 100644
          return;
      }
  
-@@ -857,7 +1558,10 @@ void VideoStream::updateAdaptiveQuality()
+@@ -857,7 +1600,10 @@ void VideoStream::updateAdaptiveQuality()
      }
  
      const int fps = std::max(1, d->requestedFrameRate.load());
@@ -10841,7 +10966,7 @@ index 558a518..1491a26 100644
      if (pixels <= 0.0) {
          return;
      }
-@@ -901,25 +1605,48 @@ void VideoStream::sendFrame(const VideoFrame &frame)
+@@ -901,25 +1647,48 @@ void VideoStream::sendFrame(const VideoFrame &frame)
  {
      auto peer = d->session->rdpPeer();
      if (peer->IsWriteBlocked && peer->IsWriteBlocked(peer)) {
@@ -10904,7 +11029,7 @@ index 558a518..1491a26 100644
      }
  
      QMetaObject::invokeMethod(this, &VideoStream::updateBackpressure, Qt::QueuedConnection);
-@@ -927,16 +1654,28 @@ void VideoStream::sendFrame(const VideoFrame &frame)
+@@ -927,16 +1696,28 @@ void VideoStream::sendFrame(const VideoFrame &frame)
  
  void VideoStream::sendFrameH264(const VideoFrame &frame)
  {
@@ -10937,7 +11062,7 @@ index 558a518..1491a26 100644
  
      {
          std::lock_guard lock(d->pendingFramesMutex);
-@@ -955,7 +1694,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
+@@ -955,7 +1736,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
      endFramePdu.frameId = frameId;
  
      RDPGFX_SURFACE_COMMAND surfaceCommand;
@@ -10946,7 +11071,7 @@ index 558a518..1491a26 100644
      surfaceCommand.codecId = RDPGFX_CODECID_AVC420;
      surfaceCommand.contextId = 0;
      surfaceCommand.format = PIXEL_FORMAT_BGRX32;
-@@ -990,29 +1729,37 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
+@@ -990,29 +1771,37 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
      const UINT startStatus = d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
      if (startStatus != CHANNEL_RC_OK) {
          qCWarning(KRDP) << "StartFrame failed" << startStatus << "frameId" << frameId;
@@ -10988,7 +11113,7 @@ index 558a518..1491a26 100644
          return;
      }
  
-@@ -1044,13 +1791,18 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1044,13 +1833,18 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
          return;
      }
  
@@ -11008,7 +11133,7 @@ index 558a518..1491a26 100644
      }
  
      RDPGFX_START_FRAME_PDU startFramePdu;
-@@ -1065,9 +1817,9 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1065,9 +1859,9 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
      const RECTANGLE_16 *extents = region16_extents(&*invalidRegion);
  
      RDPGFX_SURFACE_COMMAND surfaceCommand;
@@ -11020,7 +11145,7 @@ index 558a518..1491a26 100644
      surfaceCommand.format = PIXEL_FORMAT_BGRX32;
      surfaceCommand.left = extents->left;
      surfaceCommand.top = extents->top;
-@@ -1081,8 +1833,19 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1081,8 +1875,19 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
  
      const UINT status = d->gfxContext->SurfaceFrameCommand(d->gfxContext.get(), &surfaceCommand, &startFramePdu, &endFramePdu);
      if (status != CHANNEL_RC_OK) {
@@ -11042,7 +11167,7 @@ index 558a518..1491a26 100644
      }
  
      region16_uninit(&*invalidRegion);
-@@ -1090,24 +1853,29 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1090,24 +1895,29 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
  
  void VideoStream::updateBackpressure()
  {
@@ -11171,7 +11296,7 @@ index d92ff42..42bbea7 100644
      void sendFrame(const VideoFrame &frame);
      void sendFrameH264(const VideoFrame &frame);
 diff --git a/src/VideoStreamSurface.cpp b/src/VideoStreamSurface.cpp
-index a1a59ea..7400d88 100644
+index a1a59ea..935f35b 100644
 --- a/src/VideoStreamSurface.cpp
 +++ b/src/VideoStreamSurface.cpp
 @@ -6,6 +6,7 @@
@@ -11216,7 +11341,7 @@ index a1a59ea..7400d88 100644
      if (encodedStream) {
          encodedStream->stop();
          encodedStream.reset();
-@@ -38,7 +57,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -38,23 +57,32 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
          encodedStream->setEncoder(PipeWireEncodedStream::H264Baseline);
          encodedStream->setQuality(quality);
          encodedStream->setMaxFramerate(requestedFrameRate, 1);
@@ -11226,8 +11351,12 @@ index a1a59ea..7400d88 100644
 +        encodedStream->setMaxPendingFrames(4);
          if (requestedSize.isValid()) {
              encodedStream->setRequestedSize(requestedSize);
++            if (size.isEmpty()) {
++                size = requestedSize;
++            }
          }
-@@ -47,14 +68,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+ 
+         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::newPacket, this, [this](const auto &packet) {
              onPacketReceived(packet);
          });
          QObject::connect(encodedStream.get(), &PipeWireEncodedStream::sizeChanged, this, [this](const QSize &newSize) {
@@ -11249,7 +11378,7 @@ index a1a59ea..7400d88 100644
              }
          }
          if (m_stream->streamingEnabled() && nodeId != 0) {
-@@ -77,7 +102,8 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -77,7 +105,8 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
              },
              Qt::QueuedConnection);
          QObject::connect(sourceStream.get(), &PipeWireSourceStream::streamParametersChanged, this, [this]() {
@@ -11259,7 +11388,7 @@ index a1a59ea..7400d88 100644
          });
          QObject::connect(
              sourceStream.get(),
-@@ -90,12 +116,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -90,12 +119,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
              },
              Qt::QueuedConnection);
  
@@ -11283,7 +11412,7 @@ index a1a59ea..7400d88 100644
              }
              if (!created) {
                  qCWarning(KRDP) << "Could not create PipeWire source stream" << sourceStream->error();
-@@ -103,8 +135,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -103,8 +138,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
                  return;
              }
              size = sourceStream->size();
@@ -11294,7 +11423,16 @@ index a1a59ea..7400d88 100644
      }
  }
  
-@@ -126,13 +159,14 @@ void VideoStreamSurface::setStreamingEnabled(bool enabled)
+@@ -119,20 +155,21 @@ void VideoStreamSurface::setStreamingEnabled(bool enabled)
+         if (enabled && nodeId != 0) {
+             if (encodedStream->state() == PipeWireBaseEncodedStream::Paused) {
+                 encodedStream->resume();
+-            } else {
++            } else if (!encodedStream->isActive() && encodedStream->state() == PipeWireBaseEncodedStream::Idle) {
+                 encodedStream->start();
+             }
+-        } else {
++        } else if (!enabled) {
              encodedStream->pause();
          }
      }
@@ -11311,7 +11449,7 @@ index a1a59ea..7400d88 100644
      if (encodedStream) {
          encodedStream->setQuality(quality);
      }
-@@ -140,9 +174,13 @@ void VideoStreamSurface::setVideoQuality(quint8 quality)
+@@ -140,9 +177,13 @@ void VideoStreamSurface::setVideoQuality(quint8 quality)
  
  void VideoStreamSurface::setRequestedSize(const QSize &newSize)
  {
@@ -11325,7 +11463,7 @@ index a1a59ea..7400d88 100644
      }
      if (sourceStream) {
          sourceStream->setRequestedSize(newSize);
-@@ -151,6 +189,9 @@ void VideoStreamSurface::setRequestedSize(const QSize &newSize)
+@@ -151,6 +192,9 @@ void VideoStreamSurface::setRequestedSize(const QSize &newSize)
  
  void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectSerial, int fd)
  {
@@ -11335,7 +11473,7 @@ index a1a59ea..7400d88 100644
      nodeId = newNodeId;
      objectSerial = newObjectSerial;
      pipeWireFd = fd;
-@@ -158,8 +199,13 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
+@@ -158,8 +202,13 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
      if (encodedStream) {
          encodedStream->setObjectSerial(objectSerial);
          encodedStream->setNodeId(nodeId);
@@ -11351,7 +11489,7 @@ index a1a59ea..7400d88 100644
              encodedStream->start();
          }
      }
-@@ -169,25 +215,31 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
+@@ -169,26 +218,40 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
      }
  
      bool created = false;
@@ -11381,12 +11519,22 @@ index a1a59ea..7400d88 100644
  
  void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &data)
  {
++    const QSize effectiveSize = !size.isEmpty() ? size : requestedSize;
++    if (effectiveSize.isEmpty()) {
++        return;
++    }
++    if (data.isKeyFrame() && !data.data().isEmpty()) {
++        lastKeyFrameData = data.data();
++        lastKeyFrameSize = effectiveSize;
++    }
      VideoFrame frameData;
+-    frameData.size = size;
 +    frameData.monitorIndex = monitorIndex;
-     frameData.size = size;
++    frameData.size = effectiveSize;
      frameData.data = data.data();
      frameData.isKeyFrame = data.isKeyFrame();
-@@ -197,6 +249,7 @@ void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &d
+     queueFrame(frameData);
+@@ -197,6 +260,7 @@ void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &d
  void VideoStreamSurface::onFrameReceived(const PipeWireFrame &data)
  {
      VideoFrame frameData;
@@ -11395,7 +11543,7 @@ index a1a59ea..7400d88 100644
      frameData.damage = data.damage.value_or(QRegion(QRect(QPoint(0, 0), frameData.size)));
      if (data.presentationTimestamp) {
 diff --git a/src/VideoStreamSurface.h b/src/VideoStreamSurface.h
-index c0058f6..02bb000 100644
+index c0058f6..02e2b98 100644
 --- a/src/VideoStreamSurface.h
 +++ b/src/VideoStreamSurface.h
 @@ -5,6 +5,7 @@
@@ -11422,7 +11570,7 @@ index c0058f6..02bb000 100644
  
      void setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate);
      void setStreamingEnabled(bool enabled);
-@@ -40,13 +43,18 @@ public:
+@@ -40,13 +43,20 @@ public:
      std::unique_ptr<PipeWireEncodedStream> encodedStream;
      std::unique_ptr<PipeWireSourceStream> sourceStream;
      DmaBufHandler dmaBufHandler;
@@ -11436,6 +11584,8 @@ index c0058f6..02bb000 100644
      QSize size;
      QSize requestedSize;
 -    bool pendingReset = true;
++    QByteArray lastKeyFrameData;
++    QSize lastKeyFrameSize;
 +    quint8 lastQuality = 100;
 +    bool awaitingH264KeyFrame = false;
 +    std::atomic<bool> pendingReset{true};
@@ -11443,10 +11593,18 @@ index c0058f6..02bb000 100644
  private:
      VideoStream *const m_stream;
 diff --git a/src/screencasting.cpp b/src/screencasting.cpp
-index c6f3740..6715938 100644
+index c6f3740..4b9ecf8 100644
 --- a/src/screencasting.cpp
 +++ b/src/screencasting.cpp
-@@ -90,7 +90,6 @@ public:
+@@ -24,7 +24,6 @@ public:
+     ~ScreencastingStreamPrivate()
+     {
+         close();
+-        q->deleteLater();
+     }
+ 
+     void zkde_screencast_stream_unstable_v1_created(uint32_t node) override
+@@ -90,7 +89,6 @@ public:
          if (!isInitialized()) {
              qWarning() << "Remember requesting the interface on your desktop file: X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1";
          }
@@ -11454,7 +11612,7 @@ index c6f3740..6715938 100644
      }
  
      ~ScreencastingPrivate()
-@@ -111,6 +110,11 @@ Screencasting::Screencasting(QObject *parent)
+@@ -111,6 +109,11 @@ Screencasting::Screencasting(QObject *parent)
  
  Screencasting::~Screencasting() = default;
  
@@ -11466,24 +11624,36 @@ index c6f3740..6715938 100644
  ScreencastingStream *Screencasting::createOutputStream(QScreen *screen, Screencasting::CursorMode mode)
  {
      if (!d->isActive()) {
-@@ -150,6 +154,9 @@ ScreencastingStream *Screencasting::createWorkspaceStream(Screencasting::CursorM
+@@ -123,7 +126,7 @@ ScreencastingStream *Screencasting::createOutputStream(QScreen *screen, Screenca
+         return nullptr;
+     }
+ 
+-    auto stream = new ScreencastingStream(this);
++    auto stream = new ScreencastingStream(nullptr);
+     stream->setObjectName(screen->name());
+     stream->d->init(d->stream_output(output, mode));
+     stream->d->m_size = screen->virtualSize();
+@@ -150,7 +153,10 @@ ScreencastingStream *Screencasting::createWorkspaceStream(Screencasting::CursorM
  
  ScreencastingStream *Screencasting::createRegionStream(QRect g, qreal scale, Screencasting::CursorMode mode)
  {
+-    auto stream = new ScreencastingStream(this);
 +    if (!d || !d->isActive()) {
 +        return nullptr;
 +    }
-     auto stream = new ScreencastingStream(this);
++    auto stream = new ScreencastingStream(nullptr);
      stream->d->init(d->stream_region(g.x(), g.y(), g.width(), g.height(), wl_fixed_from_double(scale), mode));
      stream->d->m_size = g.size();
-@@ -158,8 +165,12 @@ ScreencastingStream *Screencasting::createRegionStream(QRect g, qreal scale, Scr
+     return stream;
+@@ -158,8 +164,12 @@ ScreencastingStream *Screencasting::createRegionStream(QRect g, qreal scale, Scr
  
  ScreencastingStream *Screencasting::createVirtualMonitorStream(const QString &name, const QSize &resolution, qreal dpr, Screencasting::CursorMode mode)
  {
+-    auto stream = new ScreencastingStream(this);
 +    if (!d || !d->isActive()) {
 +        return nullptr;
 +    }
-     auto stream = new ScreencastingStream(this);
++    auto stream = new ScreencastingStream(nullptr);
      stream->d->init(d->stream_virtual_output(name, resolution.width(), resolution.height(), wl_fixed_from_double(dpr), mode));
 +    stream->d->m_size = resolution;
      return stream;

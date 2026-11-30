@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <QDateTime>
@@ -856,14 +857,43 @@ void VideoStream::setPipeWireSources(const QList<PipeWireStreamTarget> &sources)
         surf.monitorIndex = static_cast<int>(i);
         surf.outputOrigin = sources[i].geometry.topLeft();
         if (!sources[i].geometry.size().isEmpty()) {
-            surf.setRequestedSize(sources[i].geometry.size());
+            surf.requestedSize = sources[i].geometry.size();
+            if (surf.size.isEmpty()) {
+                surf.size = sources[i].geometry.size();
+            }
         }
         surf.pendingReset.store(true, std::memory_order_release);
-        if (d->session->isAuthenticated() && mode.has_value()) {
-            surf.setActiveEncodingMode(*mode, d->quality, d->requestedFrameRate.load());
+
+        // If this surface is already actively streaming the exact same PipeWire node, keep its
+        // live encoder running seamlessly rather than tearing down or double-starting it!
+        const bool sameActiveNode = (sources[i].nodeId != 0 && surf.nodeId == sources[i].nodeId && (surf.encodedStream || surf.sourceStream));
+        if (sameActiveNode) {
+            if (sources[i].fd >= 0 && sources[i].fd != surf.pipeWireFd) {
+                ::close(sources[i].fd);
+            }
+            if (!sources[i].geometry.size().isEmpty()) {
+                surf.setRequestedSize(sources[i].geometry.size());
+            }
+            surf.setStreamingEnabled(d->streamingEnabled);
+            continue;
         }
-        surf.setPipeWireSource(sources[i].nodeId, sources[i].objectSerial, sources[i].fd);
-        surf.setStreamingEnabled(d->streamingEnabled);
+
+        if (surf.pipeWireFd >= 0 && surf.pipeWireFd != sources[i].fd) {
+            ::close(surf.pipeWireFd);
+        }
+        surf.nodeId = sources[i].nodeId;
+        surf.objectSerial = sources[i].objectSerial;
+        surf.pipeWireFd = sources[i].fd;
+        surf.lastKeyFrameData.clear();
+        surf.lastKeyFrameSize = {};
+
+        if (d->session->isAuthenticated() && mode.has_value()) {
+            // setActiveEncodingMode configures objectSerial/nodeId/dup(pipeWireFd) and starts once if streamingEnabled.
+            surf.setActiveEncodingMode(*mode, d->quality, d->requestedFrameRate.load());
+        } else {
+            surf.setPipeWireSource(sources[i].nodeId, sources[i].objectSerial, sources[i].fd);
+            surf.setStreamingEnabled(d->streamingEnabled);
+        }
     }
 
     qCInfo(KRDP) << "Configured" << sources.size() << "multi-monitor PipeWire video stream(s)";
@@ -1285,6 +1315,18 @@ void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
             }
 
             surfObj.awaitingH264KeyFrame = (mode == EncodingMode::H264);
+
+            // Replay cached IDR keyframe for sibling monitors whose screen is currently static
+            // so ResetGraphics immediately paints all monitors instead of leaving static ones black.
+            if (mode == EncodingMode::H264 && static_cast<int>(i) != triggerMonitorIndex && !surfObj.lastKeyFrameData.isEmpty()
+                && surfObj.lastKeyFrameSize == g.size()) {
+                VideoFrame replayFrame;
+                replayFrame.monitorIndex = static_cast<int>(i);
+                replayFrame.size = g.size();
+                replayFrame.data = surfObj.lastKeyFrameData;
+                replayFrame.isKeyFrame = true;
+                sendFrameH264(replayFrame);
+            }
         }
 
         qCInfo(KRDP) << "RDPGFX multi-monitor reset complete: monitors=" << layout.size() << "bounds=" << bounds.size()
