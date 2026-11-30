@@ -47,19 +47,29 @@ public:
 
         connect(session.get(), &KRdp::AbstractSession::error, this, &SessionWrapper::sessionError);
         connect(session.get(), &KRdp::AbstractSession::started, this, &SessionWrapper::onSessionStarted);
+        connect(session.get(), &KRdp::AbstractSession::streamsChanged, this, &SessionWrapper::onStreamsChanged);
         connect(session.get(), &KRdp::AbstractSession::clipboardDataChanged, connection->clipboard(), &KRdp::Clipboard::setServerData);
 
         connect(connection->videoStream(), &KRdp::VideoStream::cursorChanged, this, &SessionWrapper::onCursorUpdate);
         connect(connection->videoStream(), &KRdp::VideoStream::sizeChanged, session.get(), &KRdp::AbstractSession::setSize);
         connect(connection->videoStream(), &KRdp::VideoStream::enabledChanged, this, &SessionWrapper::onVideoStreamEnabledChanged);
+        connect(connection->videoStream(), &KRdp::VideoStream::requestedMonitorLayoutChanged, session.get(), &KRdp::AbstractSession::setRequestedMonitors);
         connect(connection->inputHandler(), &KRdp::InputHandler::inputEvent, session.get(), &KRdp::AbstractSession::sendEvent);
         connect(connection->clipboard(), &KRdp::Clipboard::clientDataChanged, session.get(), [clipboard = connection->clipboard(), this]() {
             session->setClipboardData(clipboard->getClipboard());
         });
         connect(connection->displayControl(),
+                &KRdp::DisplayControl::requestedMonitorLayoutChanged,
+                connection->videoStream(),
+                &KRdp::VideoStream::setRequestedMonitorLayout);
+        connect(connection->displayControl(),
                 &KRdp::DisplayControl::requestedScreenSizeChanged,
                 connection->videoStream(),
-                &KRdp::VideoStream::setRequestedSize);
+                [vs = connection->videoStream()](const QSize &sz) {
+                    if (vs->requestedMonitorLayout().size() <= 1) {
+                        vs->setRequestedSize(sz);
+                    }
+                });
 
         connect(connection, &QObject::destroyed, this, &SessionWrapper::onConnectionDestroyed);
     }
@@ -81,11 +91,31 @@ public:
         connection->videoStream()->setStreamingEnabled(m_sessionStarted && connection->videoStream()->enabled());
     }
 
+    void applyStreams()
+    {
+        if (!connection) {
+            return;
+        }
+        const auto streams = session->takePipeWireStreams();
+        if (!streams.isEmpty()) {
+            connection->videoStream()->setPipeWireSources(streams);
+        } else {
+            connection->videoStream()->setPipeWireSource(session->nodeId(), session->objectSerial(), session->takePipeWireFd());
+        }
+        connection->videoStream()->setStreamingEnabled(connection->videoStream()->enabled());
+    }
+
     void onSessionStarted()
     {
         m_sessionStarted = true;
-        connection->videoStream()->setPipeWireSource(session->nodeId(), session->objectSerial(), session->takePipeWireFd());
-        connection->videoStream()->setStreamingEnabled(connection->videoStream()->enabled());
+        applyStreams();
+    }
+
+    void onStreamsChanged()
+    {
+        if (m_sessionStarted) {
+            applyStreams();
+        }
     }
 
     void onConnectionDestroyed()
@@ -259,6 +289,7 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
                 break;
             }
         }
+        wrapper->session->setRequestedMonitors(safeConnection->videoStream()->requestedMonitorLayout());
         wrapper->connection->videoStream()->setAdaptiveQuality(m_adaptiveQuality);
         wrapper->connection->videoStream()->setVideoQuality(m_quality.value());
         connect(wrapper.get(), &SessionWrapper::connectionDestroyed, this, [this](SessionWrapper *wrapper) {

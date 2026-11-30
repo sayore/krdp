@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include "VideoStream.h"
 #include "freerdp/server/disp.h"
+#include <QList>
 #include <QObject>
 
 #include "krdp_export.h"
@@ -26,6 +28,7 @@ public:
 
 Q_SIGNALS:
     void requestedScreenSizeChanged(const QSize &size);
+    void requestedMonitorLayoutChanged(const QList<RdpMonitor> &monitors);
 
 private:
     RdpConnection *m_session = nullptr;

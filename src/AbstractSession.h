@@ -4,12 +4,14 @@
 
 #pragma once
 
+#include "VideoStream.h"
 #include "krdp_export.h"
 
 #include <memory>
 #include <optional>
 
 #include <QEvent>
+#include <QList>
 #include <QObject>
 #include <QSize>
 #include <QString>
@@ -41,8 +43,13 @@ public:
 
     void setActiveStream(int stream);
     void setVirtualMonitor(const VirtualMonitor &vm);
+    void setRequestedMonitors(const QList<RdpMonitor> &monitors);
+    QList<RdpMonitor> requestedMonitors() const;
+
     quint32 nodeId() const;
     int takePipeWireFd();
+    QList<PipeWireStreamTarget> takePipeWireStreams();
+    QList<PipeWireStreamTarget> pipeWireStreams() const;
 
     void setSize(QSize size);
 
@@ -65,6 +72,7 @@ public:
 Q_SIGNALS:
     void started();
     void error();
+    void streamsChanged();
 
     /**
      * Emitted whenever the system's clipboard data changes.
@@ -78,11 +86,15 @@ protected:
     std::optional<VirtualMonitor> virtualMonitor() const;
     std::optional<int> activeStream() const;
 
+    virtual void onRequestedMonitorsChanged();
+    std::shared_ptr<QEvent> mapPointerEventToStream(const std::shared_ptr<QEvent> &event, QSize &outStreamSize, QString &outMappingId) const;
+
     void setStarted(bool started);
     void setLogicalSize(QSize size);
     void setNodeId(quint32 nodeId);
     void setPipeWireFd(int fd);
     void setObjectSerial(quint64 objectSerial);
+    void setPipeWireStreams(const QList<PipeWireStreamTarget> &streams);
 
 private:
     class Private;

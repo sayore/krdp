@@ -23,23 +23,35 @@ static UINT display_control_receive_monitor_layout(DispServerContext *context, c
         return CHANNEL_RC_OK;
     }
 
-    // Prefer the primary monitor if the client advertises multiple monitors rather than
-    // tearing down the channel with CHANNEL_RC_BAD_CHANNEL.
-    const DISPLAY_CONTROL_MONITOR_LAYOUT *chosen = &pdu->Monitors[0];
-    for (UINT32 i = 0; i < pdu->NumMonitors; ++i) {
-        if (pdu->Monitors[i].Flags & DISPLAY_CONTROL_MONITOR_PRIMARY) {
-            chosen = &pdu->Monitors[i];
+    QList<RdpMonitor> rawMonitors;
+    rawMonitors.reserve(static_cast<qsizetype>(std::min<UINT32>(pdu->NumMonitors, 16u)));
+    for (UINT32 i = 0; i < std::min<UINT32>(pdu->NumMonitors, 16u); ++i) {
+        const auto &m = pdu->Monitors[i];
+        RdpMonitor mon;
+        mon.geometry = QRect(m.Left, m.Top, static_cast<int>(m.Width), static_cast<int>(m.Height));
+        mon.isPrimary = (m.Flags & DISPLAY_CONTROL_MONITOR_PRIMARY) != 0;
+        if (m.DesktopScaleFactor >= 100 && m.DesktopScaleFactor <= 500) {
+            mon.scale = static_cast<qreal>(m.DesktopScaleFactor) / 100.0;
+        }
+        rawMonitors.push_back(mon);
+    }
+
+    const QList<RdpMonitor> normalized = VideoStream::normalizeMonitorLayout(rawMonitors);
+    if (normalized.isEmpty()) {
+        return CHANNEL_RC_OK;
+    }
+
+    QSize primarySize = normalized.first().geometry.size();
+    for (const auto &mon : normalized) {
+        if (mon.isPrimary) {
+            primarySize = mon.geometry.size();
             break;
         }
     }
 
-    // Clamp to MS-RDPEGFX / RDPEDISP bounds and align to even dimensions required by YUV420 H.264.
-    const int width = static_cast<int>(std::clamp<UINT32>(chosen->Width, 200u, 8192u) & ~1u);
-    const int height = static_cast<int>(std::clamp<UINT32>(chosen->Height, 200u, 8192u) & ~1u);
-    const QSize monitorSize(width, height);
-
     auto c = static_cast<DisplayControl *>(context->custom);
-    Q_EMIT c->requestedScreenSizeChanged(monitorSize);
+    Q_EMIT c->requestedMonitorLayoutChanged(normalized);
+    Q_EMIT c->requestedScreenSizeChanged(primarySize);
 
     return CHANNEL_RC_OK;
 }
@@ -68,7 +80,7 @@ bool DisplayControl::initialize()
 
     m_dispManager->DispMonitorLayout = display_control_receive_monitor_layout;
 
-    m_dispManager->MaxNumMonitors = 1;
+    m_dispManager->MaxNumMonitors = 16;
     m_dispManager->MaxMonitorAreaFactorA = 8192;
     m_dispManager->MaxMonitorAreaFactorB = 8192;
 

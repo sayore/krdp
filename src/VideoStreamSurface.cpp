@@ -6,6 +6,7 @@
 #include "VideoStreamSurface.h"
 
 #include <chrono>
+#include <unistd.h>
 
 #include "krdp_logging.h"
 
@@ -14,10 +15,27 @@ namespace KRdp
 
 namespace clk = std::chrono;
 
-VideoStreamSurface::VideoStreamSurface(VideoStream *stream)
+VideoStreamSurface::VideoStreamSurface(VideoStream *stream, int index)
     : QObject(stream)
+    , monitorIndex(index)
     , m_stream(stream)
 {
+}
+
+VideoStreamSurface::~VideoStreamSurface()
+{
+    if (encodedStream) {
+        encodedStream->stop();
+        encodedStream.reset();
+    }
+    if (sourceStream) {
+        sourceStream->stopStreaming();
+        sourceStream.reset();
+    }
+    if (pipeWireFd >= 0) {
+        ::close(pipeWireFd);
+        pipeWireFd = -1;
+    }
 }
 
 void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
@@ -50,14 +68,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             onPacketReceived(packet);
         });
         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::sizeChanged, this, [this](const QSize &newSize) {
-            m_stream->setSize(newSize);
+            size = newSize;
+            m_stream->onSurfaceSizeChanged(monitorIndex, newSize);
         });
         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::cursorChanged, m_stream, &VideoStream::cursorChanged);
         if (nodeId != 0) {
             encodedStream->setObjectSerial(objectSerial);
             encodedStream->setNodeId(nodeId);
-            if (pipeWireFd > 0) {
-                encodedStream->setFd(pipeWireFd);
+            if (pipeWireFd >= 0) {
+                const int dupFd = ::dup(pipeWireFd);
+                if (dupFd >= 0) {
+                    encodedStream->setFd(dupFd);
+                }
             }
         }
         if (m_stream->streamingEnabled() && nodeId != 0) {
@@ -80,7 +102,8 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             },
             Qt::QueuedConnection);
         QObject::connect(sourceStream.get(), &PipeWireSourceStream::streamParametersChanged, this, [this]() {
-            m_stream->setSize(sourceStream->size());
+            size = sourceStream->size();
+            m_stream->onSurfaceSizeChanged(monitorIndex, size);
         });
         QObject::connect(
             sourceStream.get(),
@@ -93,12 +116,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             },
             Qt::QueuedConnection);
 
-        if (nodeId != 0 && pipeWireFd) {
+        if (nodeId != 0 && pipeWireFd >= 0) {
+            const int dupFd = ::dup(pipeWireFd);
             bool created = false;
-            if (objectSerial != quint64(-1)) {
-                created = sourceStream->createStream(objectSerial, pipeWireFd);
-            } else {
-                created = sourceStream->createStream(nodeId, pipeWireFd);
+            if (dupFd >= 0) {
+                if (objectSerial != quint64(-1)) {
+                    created = sourceStream->createStream(objectSerial, dupFd);
+                } else {
+                    created = sourceStream->createStream(nodeId, dupFd);
+                }
+                if (!created) {
+                    ::close(dupFd);
+                }
             }
             if (!created) {
                 qCWarning(KRDP) << "Could not create PipeWire source stream" << sourceStream->error();
@@ -106,6 +135,7 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
                 return;
             }
             size = sourceStream->size();
+            m_stream->onSurfaceSizeChanged(monitorIndex, size);
             sourceStream->setActive(m_stream->streamingEnabled());
         }
     }
@@ -159,6 +189,9 @@ void VideoStreamSurface::setRequestedSize(const QSize &newSize)
 
 void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectSerial, int fd)
 {
+    if (pipeWireFd >= 0 && pipeWireFd != fd) {
+        ::close(pipeWireFd);
+    }
     nodeId = newNodeId;
     objectSerial = newObjectSerial;
     pipeWireFd = fd;
@@ -166,8 +199,13 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
     if (encodedStream) {
         encodedStream->setObjectSerial(objectSerial);
         encodedStream->setNodeId(nodeId);
-        encodedStream->setFd(pipeWireFd);
-        if (m_stream->streamingEnabled()) {
+        if (pipeWireFd >= 0) {
+            const int dupFd = ::dup(pipeWireFd);
+            if (dupFd >= 0) {
+                encodedStream->setFd(dupFd);
+            }
+        }
+        if (m_stream->streamingEnabled() && nodeId != 0) {
             encodedStream->start();
         }
     }
@@ -177,25 +215,31 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
     }
 
     bool created = false;
+    const int streamFd = pipeWireFd >= 0 ? ::dup(pipeWireFd) : -1;
     if (objectSerial != quint64(-1)) {
-        created = sourceStream->createStream(objectSerial, fd);
+        created = sourceStream->createStream(objectSerial, streamFd >= 0 ? streamFd : 0);
     } else {
-        created = sourceStream->createStream(nodeId, fd);
+        created = sourceStream->createStream(nodeId, streamFd >= 0 ? streamFd : 0);
     }
 
     if (!created) {
+        if (streamFd >= 0) {
+            ::close(streamFd);
+        }
         qCWarning(KRDP) << "Could not create PipeWire source stream" << sourceStream->error();
         m_stream->failVideoInitialization();
         return;
     }
 
-    m_stream->setSize(sourceStream->size());
+    size = sourceStream->size();
+    m_stream->onSurfaceSizeChanged(monitorIndex, size);
     sourceStream->setActive(m_stream->streamingEnabled());
 }
 
 void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &data)
 {
     VideoFrame frameData;
+    frameData.monitorIndex = monitorIndex;
     frameData.size = size;
     frameData.data = data.data();
     frameData.isKeyFrame = data.isKeyFrame();
@@ -205,6 +249,7 @@ void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &d
 void VideoStreamSurface::onFrameReceived(const PipeWireFrame &data)
 {
     VideoFrame frameData;
+    frameData.monitorIndex = monitorIndex;
     frameData.size = data.dataFrame ? data.dataFrame->size : QSize(data.dmabuf ? data.dmabuf->width : 0, data.dmabuf ? data.dmabuf->height : 0);
     frameData.damage = data.damage.value_or(QRegion(QRect(QPoint(0, 0), frameData.size)));
     if (data.presentationTimestamp) {

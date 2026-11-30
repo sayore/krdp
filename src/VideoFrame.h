@@ -45,6 +45,11 @@ struct VideoFrame {
      */
     bool isKeyFrame = false;
     /**
+     * Zero-based target monitor / surface index for multi-monitor sessions.
+     */
+    int monitorIndex = 0;
+
+    /**
      * When was this frame presented.
      */
     std::chrono::system_clock::time_point presentationTimeStamp;
