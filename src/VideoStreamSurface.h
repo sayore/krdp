@@ -30,6 +30,7 @@ public:
     explicit VideoStreamSurface(VideoStream *stream, int monitorIndex = 0);
     ~VideoStreamSurface() override;
 
+    void stopCapture();
     void setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate);
     void setStreamingEnabled(bool enabled);
     void setVideoQuality(quint8 quality);

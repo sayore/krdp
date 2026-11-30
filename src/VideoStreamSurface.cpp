@@ -24,23 +24,15 @@ VideoStreamSurface::VideoStreamSurface(VideoStream *stream, int index)
 
 VideoStreamSurface::~VideoStreamSurface()
 {
-    if (encodedStream) {
-        encodedStream->stop();
-        encodedStream.reset();
-    }
-    if (sourceStream) {
-        sourceStream->stopStreaming();
-        sourceStream.reset();
-    }
+    stopCapture();
     if (pipeWireFd >= 0) {
         ::close(pipeWireFd);
         pipeWireFd = -1;
     }
 }
 
-void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
+void VideoStreamSurface::stopCapture()
 {
-    lastQuality = quality;
     if (encodedStream) {
         encodedStream->stop();
         encodedStream.reset();
@@ -49,6 +41,12 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
         sourceStream->stopStreaming();
         sourceStream.reset();
     }
+}
+
+void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
+{
+    lastQuality = quality;
+    stopCapture();
 
     if (mode == VideoStream::EncodingMode::H264) {
         encodedStream = std::make_unique<PipeWireEncodedStream>();
@@ -105,6 +103,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             },
             Qt::QueuedConnection);
         QObject::connect(sourceStream.get(), &PipeWireSourceStream::streamParametersChanged, this, [this]() {
+            if (!sourceStream) {
+                return;
+            }
             size = sourceStream->size();
             m_stream->onSurfaceSizeChanged(monitorIndex, size);
         });

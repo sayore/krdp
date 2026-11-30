@@ -109,7 +109,7 @@ std::chrono::system_clock::duration NetworkDetection::averageRTT() const
 
 quint32 NetworkDetection::bandwidth() const
 {
-    return d->averageBandwidthBps.load() * 8 / 1000;
+    return static_cast<quint32>(uint64_t{d->averageBandwidthBps.load()} * 8 / 1000);
 }
 
 void NetworkDetection::initialize()
@@ -142,7 +142,7 @@ void NetworkDetection::stopBandwidthMeasure()
 
 void NetworkDetection::update()
 {
-    if (d->session->state() != RdpConnection::State::Streaming) {
+    if (!d->rdpAutodetect || d->session->state() != RdpConnection::State::Streaming) {
         return;
     }
 
@@ -243,8 +243,8 @@ void NetworkDetection::updateAverageRtt()
 
     Q_EMIT rttChanged();
 
-    const auto bandwidthBps = d->averageBandwidthBps.load();
-    if (bandwidthBps == 0) {
+    const auto bandwidthKbps = bandwidth();
+    if (bandwidthKbps == 0) {
         return;
     }
 
@@ -254,11 +254,11 @@ void NetworkDetection::updateAverageRtt()
 
     d->lastNetworkResult = now;
 
-    rdpNetworkCharacteristicsResult result;
+    rdpNetworkCharacteristicsResult result{};
     result.type = RDP_NETCHAR_RESULT_TYPE_BASE_RTT_BW_AVG_RTT;
-    result.baseRTT = clk::duration_cast<clk::milliseconds>(minimum).count();
-    result.averageRTT = clk::duration_cast<clk::milliseconds>(average).count();
-    result.bandwidth = bandwidthBps;
+    result.baseRTT = std::max<int64_t>(1, clk::duration_cast<clk::milliseconds>(minimum).count());
+    result.averageRTT = std::max<int64_t>(1, clk::duration_cast<clk::milliseconds>(average).count());
+    result.bandwidth = bandwidthKbps;
     d->rdpAutodetect->NetworkCharacteristicsResult(d->rdpAutodetect, RDP_TRANSPORT_TCP, d->nextSequenceNumber(), &result);
 }
 

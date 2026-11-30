@@ -162,6 +162,11 @@ public:
 
     NetworkDetection *networkDetection() const;
 
+    /**
+     * True when this connection is a Hyper-V VMConnect (AF_VSOCK) enhanced session.
+     */
+    bool isVmConnectMode() const;
+
 private:
     friend BOOL peerCapabilities(freerdp_peer *);
     friend BOOL peerActivate(freerdp_peer *);

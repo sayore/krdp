@@ -4,8 +4,10 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -187,9 +189,32 @@ private Q_SLOTS:
         // Shrink dynamically back to single monitor
         vs->setPipeWireSource(0, quint64(-1), -1);
 
+        // Reconnect all three monitors and disconnect while their surfaces are live.
+        const auto singleMonitorChildren = vs->children();
+        vs->setPipeWireSources(threeSources);
+        std::atomic<int> destroyedOnOwnerThread{0};
+        QObject observer;
+        int extraSurfaces = 0;
+        for (auto *child : vs->children()) {
+            if (!singleMonitorChildren.contains(child)) {
+                ++extraSurfaces;
+                connect(
+                    child,
+                    &QObject::destroyed,
+                    &observer,
+                    [&]() {
+                        if (QThread::currentThread() == vs->thread()) {
+                            ++destroyedOnOwnerThread;
+                        }
+                    },
+                    Qt::DirectConnection);
+            }
+        }
+        QCOMPARE(extraSurfaces, 2);
         conn.close();
         ::close(fds[1]);
         QTRY_COMPARE_WITH_TIMEOUT(conn.state(), KRdp::RdpConnection::State::Closed, 2000);
+        QTRY_COMPARE(destroyedOnOwnerThread.load(), extraSurfaces);
         server.stop();
     }
 };

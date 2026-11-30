@@ -846,18 +846,20 @@ index 0000000..702d6ba
 +#include "inputhandlertest.moc"
 diff --git a/autotests/videostreamqualitytest.cpp b/autotests/videostreamqualitytest.cpp
 new file mode 100644
-index 0000000..843706a
+index 0000000..13a75f4
 --- /dev/null
 +++ b/autotests/videostreamqualitytest.cpp
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,223 @@
 +// SPDX-FileCopyrightText: 2026 Amelie Krippner <amykrippner@outlook.de>
 +// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 +
 +#include <QProcess>
 +#include <QTemporaryDir>
 +#include <QTest>
++#include <QThread>
 +
 +#include <array>
++#include <atomic>
 +#include <filesystem>
 +#include <sys/socket.h>
 +#include <unistd.h>
@@ -1039,9 +1041,32 @@ index 0000000..843706a
 +        // Shrink dynamically back to single monitor
 +        vs->setPipeWireSource(0, quint64(-1), -1);
 +
++        // Reconnect all three monitors and disconnect while their surfaces are live.
++        const auto singleMonitorChildren = vs->children();
++        vs->setPipeWireSources(threeSources);
++        std::atomic<int> destroyedOnOwnerThread{0};
++        QObject observer;
++        int extraSurfaces = 0;
++        for (auto *child : vs->children()) {
++            if (!singleMonitorChildren.contains(child)) {
++                ++extraSurfaces;
++                connect(
++                    child,
++                    &QObject::destroyed,
++                    &observer,
++                    [&]() {
++                        if (QThread::currentThread() == vs->thread()) {
++                            ++destroyedOnOwnerThread;
++                        }
++                    },
++                    Qt::DirectConnection);
++            }
++        }
++        QCOMPARE(extraSurfaces, 2);
 +        conn.close();
 +        ::close(fds[1]);
 +        QTRY_COMPARE_WITH_TIMEOUT(conn.state(), KRdp::RdpConnection::State::Closed, 2000);
++        QTRY_COMPARE(destroyedOnOwnerThread.load(), extraSurfaces);
 +        server.stop();
 +    }
 +};
@@ -7550,6 +7575,55 @@ index 0b139e4..51831fb 100644
  
      /**
       * Called when the state of modifier keys changes.
+diff --git a/src/NetworkDetection.cpp b/src/NetworkDetection.cpp
+index ee184d7..e4a9050 100644
+--- a/src/NetworkDetection.cpp
++++ b/src/NetworkDetection.cpp
+@@ -109,7 +109,7 @@ std::chrono::system_clock::duration NetworkDetection::averageRTT() const
+ 
+ quint32 NetworkDetection::bandwidth() const
+ {
+-    return d->averageBandwidthBps.load() * 8 / 1000;
++    return static_cast<quint32>(uint64_t{d->averageBandwidthBps.load()} * 8 / 1000);
+ }
+ 
+ void NetworkDetection::initialize()
+@@ -142,7 +142,7 @@ void NetworkDetection::stopBandwidthMeasure()
+ 
+ void NetworkDetection::update()
+ {
+-    if (d->session->state() != RdpConnection::State::Streaming) {
++    if (!d->rdpAutodetect || d->session->state() != RdpConnection::State::Streaming) {
+         return;
+     }
+ 
+@@ -243,8 +243,8 @@ void NetworkDetection::updateAverageRtt()
+ 
+     Q_EMIT rttChanged();
+ 
+-    const auto bandwidthBps = d->averageBandwidthBps.load();
+-    if (bandwidthBps == 0) {
++    const auto bandwidthKbps = bandwidth();
++    if (bandwidthKbps == 0) {
+         return;
+     }
+ 
+@@ -254,11 +254,11 @@ void NetworkDetection::updateAverageRtt()
+ 
+     d->lastNetworkResult = now;
+ 
+-    rdpNetworkCharacteristicsResult result;
++    rdpNetworkCharacteristicsResult result{};
+     result.type = RDP_NETCHAR_RESULT_TYPE_BASE_RTT_BW_AVG_RTT;
+-    result.baseRTT = clk::duration_cast<clk::milliseconds>(minimum).count();
+-    result.averageRTT = clk::duration_cast<clk::milliseconds>(average).count();
+-    result.bandwidth = bandwidthBps;
++    result.baseRTT = std::max<int64_t>(1, clk::duration_cast<clk::milliseconds>(minimum).count());
++    result.averageRTT = std::max<int64_t>(1, clk::duration_cast<clk::milliseconds>(average).count());
++    result.bandwidth = bandwidthKbps;
+     d->rdpAutodetect->NetworkCharacteristicsResult(d->rdpAutodetect, RDP_TRANSPORT_TCP, d->nextSequenceNumber(), &result);
+ }
+ 
 diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
 index 109f194..bccb8c9 100644
 --- a/src/PlasmaScreencastV1Session.cpp
@@ -8038,7 +8112,7 @@ index 0fdddd1..29e6c82 100644
      void connectToEis();
  
 diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
-index 723b513..71fae1a 100644
+index 723b513..aafc356 100644
 --- a/src/RdpConnection.cpp
 +++ b/src/RdpConnection.cpp
 @@ -9,12 +9,24 @@
@@ -8461,10 +8535,15 @@ index 723b513..71fae1a 100644
  DisplayControl *RdpConnection::displayControl() const
  {
      return d->displayControl.get();
-@@ -392,16 +657,81 @@ NetworkDetection *RdpConnection::networkDetection() const
+@@ -392,16 +657,86 @@ NetworkDetection *RdpConnection::networkDetection() const
      return d->networkDetection.get();
  }
  
++bool RdpConnection::isVmConnectMode() const
++{
++    return d->transportInfo.vmConnectMode;
++}
++
 +bool RdpConnection::isDisallowedLoginUser(const QString &username)
 +{
 +    const QString normalized = username.section(QLatin1Char('\\'), -1).trimmed();
@@ -8543,7 +8622,7 @@ index 723b513..71fae1a 100644
      // Create an instance of our custom PeerContext extended context as context
      // rather than the plain rdpContext.
      d->peer->ContextSize = sizeof(PeerContext);
-@@ -411,6 +741,7 @@ void RdpConnection::initialize()
+@@ -411,6 +746,7 @@ void RdpConnection::initialize()
      auto result = freerdp_peer_context_new_ex(d->peer, d->server->rdpSettings());
      if (!result) {
          qCWarning(KRDP) << "Failed to create peer context";
@@ -8551,7 +8630,7 @@ index 723b513..71fae1a 100644
          return;
      }
  
-@@ -421,7 +752,7 @@ void RdpConnection::initialize()
+@@ -421,7 +757,7 @@ void RdpConnection::initialize()
  
      const bool usePamAuthentication = d->server->usePAMAuthentication();
  
@@ -8560,7 +8639,7 @@ index 723b513..71fae1a 100644
          if (!createSamFile(d->samFile, d->server->users())) {
              qFatal("Failed to create SAM database");
              return;
-@@ -436,6 +767,7 @@ void RdpConnection::initialize()
+@@ -436,6 +772,7 @@ void RdpConnection::initialize()
      auto certificate = freerdp_certificate_new_from_file(d->server->tlsCertificate().string().data());
      if (!certificate) {
          qCWarning(KRDP) << "Could not read certificate file" << d->server->tlsCertificate().string();
@@ -8568,7 +8647,7 @@ index 723b513..71fae1a 100644
          return;
      }
      freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, certificate, 1);
-@@ -443,23 +775,47 @@ void RdpConnection::initialize()
+@@ -443,23 +780,47 @@ void RdpConnection::initialize()
      auto key = freerdp_key_new_from_file(d->server->tlsCertificateKey().string().data());
      if (!key) {
          qCWarning(KRDP) << "Could not read certificate file" << d->server->tlsCertificate().string();
@@ -8624,7 +8703,7 @@ index 723b513..71fae1a 100644
  
      freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
  
-@@ -475,6 +831,7 @@ void RdpConnection::initialize()
+@@ -475,14 +836,15 @@ void RdpConnection::initialize()
      freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, true);
  
      freerdp_settings_set_bool(settings, FreeRDP_HasExtendedMouseEvent, true);
@@ -8632,8 +8711,10 @@ index 723b513..71fae1a 100644
      freerdp_settings_set_bool(settings, FreeRDP_HasHorizontalWheel, true);
      freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, true);
  
-@@ -482,7 +839,7 @@ void RdpConnection::initialize()
-     freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, true);
+-    // TODO: Implement network performance detection
+-    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, true);
++    // VMConnect uses the host-local Hyper-V transport. Only negotiate network probes for network clients.
++    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, !isVmConnectMode());
  
      freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, true);
 -    freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, true);
@@ -8641,7 +8722,7 @@ index 723b513..71fae1a 100644
      freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, false);
      freerdp_settings_set_bool(settings, FreeRDP_NSCodec, false);
      freerdp_settings_set_bool(settings, FreeRDP_FrameMarkerCommandEnabled, true);
-@@ -491,7 +848,6 @@ void RdpConnection::initialize()
+@@ -491,7 +853,6 @@ void RdpConnection::initialize()
      freerdp_settings_set_bool(settings, FreeRDP_SupportMonitorLayoutPdu, true);
      freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, true);
  
@@ -8649,7 +8730,18 @@ index 723b513..71fae1a 100644
      d->peer->Capabilities = peerCapabilities;
      d->peer->Activate = peerActivate;
      d->peer->PostConnect = peerPostConnect;
-@@ -526,6 +882,8 @@ void RdpConnection::run(std::stop_token stopToken)
+@@ -502,7 +863,9 @@ void RdpConnection::initialize()
+     context->inputHandler = d->inputHandler.get();
+ 
+     context->networkDetection = d->networkDetection.get();
+-    d->networkDetection->initialize();
++    if (!isVmConnectMode()) {
++        d->networkDetection->initialize();
++    }
+ 
+     if (!d->peer->Initialize(d->peer)) {
+         qCWarning(KRDP) << "Unable to initialize peer";
+@@ -526,6 +889,8 @@ void RdpConnection::run(std::stop_token stopToken)
      auto channelEvent = WTSVirtualChannelManagerGetEventHandle(context->virtualChannelManager);
      BYTE lastDrdynvcState = 0xFF;
      bool lastDrdynvcJoined = false;
@@ -8658,21 +8750,21 @@ index 723b513..71fae1a 100644
      setState(State::Running);
  
      while (!stopToken.stop_requested()) {
-@@ -534,21 +892,26 @@ void RdpConnection::run(std::stop_token stopToken)
+@@ -534,21 +899,25 @@ void RdpConnection::run(std::stop_token stopToken)
          std::array<HANDLE, 33> events{channelEvent, d->stopEvent};
          auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + 2, 31);
          if (handleCount <= 0) {
 -            qCDebug(KRDP) << "Unable to get transport event handles";
 +            qCWarning(KRDP) << "RDP event loop exiting: unable to get transport event handles";
-             break;
-         }
-         // Wait for something to happen on the connection.
--        WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
++            break;
++        }
 +        const DWORD waitStatus = WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
 +        if (waitStatus == WAIT_FAILED) {
 +            qCWarning(KRDP) << "RDP event loop exiting: WaitForMultipleObjects failed";
-+            break;
-+        }
+             break;
+         }
+-        // Wait for something to happen on the connection.
+-        WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
  
          // Bail out before touching the peer transport if we were asked to stop,
          // so teardown stays race-free.
@@ -8688,7 +8780,7 @@ index 723b513..71fae1a 100644
              break;
          }
  
-@@ -556,45 +919,80 @@ void RdpConnection::run(std::stop_token stopToken)
+@@ -556,45 +925,80 @@ void RdpConnection::run(std::stop_token stopToken)
          const bool drdynvcJoined = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, DRDYNVC_SVC_CHANNEL_NAME);
          const BYTE drdynvcState = WTSVirtualChannelManagerGetDrdynvcState(context->virtualChannelManager);
  
@@ -8775,7 +8867,7 @@ index 723b513..71fae1a 100644
                  }
              }
          }
-@@ -628,11 +1026,47 @@ bool RdpConnection::onCapabilities()
+@@ -628,11 +1032,47 @@ bool RdpConnection::onCapabilities()
          freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
      }
  
@@ -8824,7 +8916,7 @@ index 723b513..71fae1a 100644
      return true;
  }
  
-@@ -658,6 +1092,8 @@ static std::optional<quint8> qualitySeedForConnectionType(uint32_t connectionTyp
+@@ -658,6 +1098,8 @@ static std::optional<quint8> qualitySeedForConnectionType(uint32_t connectionTyp
  
  bool RdpConnection::onActivate()
  {
@@ -8833,7 +8925,7 @@ index 723b513..71fae1a 100644
      setState(State::Activated);
  
      if (!d->qualitySeeded) {
-@@ -681,49 +1117,81 @@ bool RdpConnection::onPostConnect()
+@@ -681,49 +1123,81 @@ bool RdpConnection::onPostConnect()
      qCInfo(KRDP) << "New client connected:" << d->peer->hostname << freerdp_peer_os_major_type_string(d->peer) << freerdp_peer_os_minor_type_string(d->peer);
  
      rdpSettings *settings = d->peer->context->settings;
@@ -8932,7 +9024,7 @@ index 723b513..71fae1a 100644
          d->videoStream->setEnabled(true);
      } else {
 diff --git a/src/RdpConnection.h b/src/RdpConnection.h
-index 531b9f0..1673262 100644
+index 531b9f0..58b01c2 100644
 --- a/src/RdpConnection.h
 +++ b/src/RdpConnection.h
 @@ -11,13 +11,17 @@
@@ -9025,7 +9117,7 @@ index 531b9f0..1673262 100644
      /**
       * Close the connection
       *
-@@ -100,6 +154,10 @@ public:
+@@ -100,10 +154,19 @@ public:
  
      Clipboard *clipboard() const;
  
@@ -9036,7 +9128,16 @@ index 531b9f0..1673262 100644
      DisplayControl *displayControl() const;
  
      NetworkDetection *networkDetection() const;
-@@ -111,6 +169,8 @@ private:
+ 
++    /**
++     * True when this connection is a Hyper-V VMConnect (AF_VSOCK) enhanced session.
++     */
++    bool isVmConnectMode() const;
++
+ private:
+     friend BOOL peerCapabilities(freerdp_peer *);
+     friend BOOL peerActivate(freerdp_peer *);
+@@ -111,6 +174,8 @@ private:
      friend BOOL suppressOutput(rdpContext *, uint8_t, const RECTANGLE_16 *);
  
      friend class Cursor;
@@ -9045,7 +9146,7 @@ index 531b9f0..1673262 100644
      friend class VideoStream;
      friend class VideoStreamSurface;
      friend class NetworkDetection;
-@@ -118,6 +178,8 @@ private:
+@@ -118,6 +183,8 @@ private:
      friend class DisplayControl;
  
      void setState(State newState);
@@ -9594,7 +9695,7 @@ index 19a5cca..3ea8564 100644
       * When was this frame presented.
       */
 diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
-index 558a518..7572c6f 100644
+index 558a518..2a4dc24 100644
 --- a/src/VideoStream.cpp
 +++ b/src/VideoStream.cpp
 @@ -14,10 +14,13 @@
@@ -9846,7 +9947,7 @@ index 558a518..7572c6f 100644
          auto settings = d->session->rdpPeerContext()->settings;
          const QSize clientSize(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
          if (!clientSize.isEmpty()) {
-@@ -334,71 +485,127 @@ bool VideoStream::initialize()
+@@ -334,121 +485,184 @@ bool VideoStream::initialize()
          }
      }
  
@@ -9940,17 +10041,10 @@ index 558a518..7572c6f 100644
 -    }
 -    if (d->surface->sourceStream) {
 -        d->surface->sourceStream->stopStreaming();
+-    }
 +    d->closing.store(true, std::memory_order_release);
 +    d->capsConfirmed.store(false, std::memory_order_release);
 +
-+    for (auto &surf : d->surfaces) {
-+        if (surf->encodedStream) {
-+            surf->encodedStream->stop();
-+        }
-+        if (surf->sourceStream) {
-+            surf->sourceStream->stopStreaming();
-+        }
-     }
      if (d->frameSubmissionThread.joinable()) {
          d->frameSubmissionThread.request_stop();
 +        d->frameQueueCv.notify_all();
@@ -9971,6 +10065,11 @@ index 558a518..7572c6f 100644
      }
  
 -    destroySurface();
+-
+-    if (d->gfxContext) {
+-        if (d->channelOpen) {
+-            d->gfxContext->Close(d->gfxContext.get());
+-            d->channelOpen = false;
 +    {
 +        std::lock_guard gfxLock(d->gfxMutex);
 +        {
@@ -9981,29 +10080,30 @@ index 558a518..7572c6f 100644
 +        {
 +            std::lock_guard lock(d->frameQueueMutex);
 +            d->frameQueue.clear();
-+        }
- 
--    if (d->gfxContext) {
--        if (d->channelOpen) {
--            d->gfxContext->Close(d->gfxContext.get());
--            d->channelOpen = false;
-+        resetLocalSurfaceState();
-+        if (d->surfaces.size() > 1) {
-+            d->surfaces.resize(1);
          }
++
++        resetLocalSurfaceState();
          d->gfxContext.reset();
      }
 -    d->activeEncodingMode.reset();
 +    d->activeEncodingMode.store(-1, std::memory_order_release);
      d->initialized = false;
  
++    // The session thread closes the graphics channel. PipeWire QObjects must be
++    // stopped and destroyed on the capture thread, alongside their queued events.
++    QMetaObject::invokeMethod(this, [this]() {
++        if (d->closing.load(std::memory_order_acquire)) {
++            d->surfaces.resize(1);
++            d->surfaces.front()->stopCapture();
++        }
++    });
      Q_EMIT closed();
-@@ -406,49 +613,59 @@ void VideoStream::close()
+ }
  
  void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
  {
 -    if (d->session->state() != RdpConnection::State::Streaming || !d->enabled) {
-+    if (d->session->state() != RdpConnection::State::Streaming || !d->enabled.load(std::memory_order_acquire)) {
++    if (d->closing.load(std::memory_order_acquire) || d->session->state() != RdpConnection::State::Streaming || !d->enabled.load(std::memory_order_acquire)) {
          return;
      }
      d->producedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -10070,7 +10170,7 @@ index 558a518..7572c6f 100644
      Q_EMIT enabledChanged();
  }
  
-@@ -459,12 +676,16 @@ void VideoStream::setStreamingEnabled(bool enabled)
+@@ -459,12 +673,16 @@ void VideoStream::setStreamingEnabled(bool enabled)
      }
  
      d->streamingEnabled = enabled;
@@ -10089,7 +10189,7 @@ index 558a518..7572c6f 100644
  }
  
  void VideoStream::setVideoQuality(quint8 quality)
-@@ -488,7 +709,7 @@ void VideoStream::setAdaptiveQuality(bool enabled)
+@@ -488,7 +706,7 @@ void VideoStream::setAdaptiveQuality(bool enabled)
  
  void VideoStream::seedQuality(quint8 quality)
  {
@@ -10098,13 +10198,14 @@ index 558a518..7572c6f 100644
          return;
      }
      const quint8 hi = std::max<quint8>(d->qualityCap, quint8(MinAdaptiveQuality));
-@@ -496,37 +717,227 @@ void VideoStream::seedQuality(quint8 quality)
+@@ -496,37 +714,227 @@ void VideoStream::seedQuality(quint8 quality)
      applyQuality();
  }
  
 -void VideoStream::setRequestedSize(const QSize &size)
 +void VideoStream::setRequestedSize(const QSize &rawSize)
-+{
+ {
+-    d->surface->setRequestedSize(size);
 +    if (rawSize.isEmpty()) {
 +        return;
 +    }
@@ -10175,8 +10276,7 @@ index 558a518..7572c6f 100644
 +}
 +
 +QList<RdpMonitor> VideoStream::requestedMonitorLayout() const
- {
--    d->surface->setRequestedSize(size);
++{
 +    std::lock_guard lock(d->monitorLayoutMutex);
 +    return d->requestedMonitors;
  }
@@ -10341,7 +10441,7 @@ index 558a518..7572c6f 100644
      }
  
      auto capsSets = capsAdvertise->capsSets;
-@@ -535,7 +946,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -535,7 +943,7 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
      std::vector<RdpCapsInformation> capsInformation;
      capsInformation.reserve(count);
  
@@ -10350,7 +10450,7 @@ index 558a518..7572c6f 100644
      for (int i = 0; i < count; ++i) {
          auto set = capsSets[i];
  
-@@ -568,8 +979,8 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -568,8 +976,8 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
              break;
          }
  
@@ -10361,7 +10461,7 @@ index 558a518..7572c6f 100644
  
          capsInformation.push_back(caps);
      }
-@@ -589,64 +1000,123 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+@@ -589,64 +997,123 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
          return CHANNEL_RC_INITIALIZATION_ERROR;
      }
  
@@ -10486,7 +10586,7 @@ index 558a518..7572c6f 100644
 +                            << ", totalDecoded=" << frameAcknowledge->totalFramesDecoded << ")";
 +            return CHANNEL_RC_OK;
 +        }
- 
++
 +        d->acksReceived++;
 +        if (d->acksReceived <= 10) {
 +            qCInfo(KRDP) << "RDPGFX FrameAcknowledge #" << d->acksReceived << "frameId=" << id << "queueDepth=" << frameAcknowledge->queueDepth
@@ -10498,7 +10598,7 @@ index 558a518..7572c6f 100644
 +                          << "pendingRemaining=" << d->pendingFrames.size();
 +        }
 +    }
-+
+ 
 +    d->frameQueueCv.notify_one();
      return CHANNEL_RC_OK;
  }
@@ -10516,7 +10616,7 @@ index 558a518..7572c6f 100644
  }
  
  bool VideoStream::openChannel()
-@@ -667,98 +1137,365 @@ bool VideoStream::openChannel()
+@@ -667,98 +1134,365 @@ bool VideoStream::openChannel()
      return true;
  }
  
@@ -10654,19 +10754,7 @@ index 558a518..7572c6f 100644
 +            qCWarning(KRDP) << "Invalid multi-monitor layout for ResetGraphics";
 +            return;
 +        }
- 
--    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
--    resetGraphicsPdu.width = newSize.width();
--    resetGraphicsPdu.height = newSize.height();
--    resetGraphicsPdu.monitorCount = 1;
--
--    MONITOR_DEF monitor = {};
--    monitor.left = 0;
--    monitor.right = newSize.width();
--    monitor.top = 0;
--    monitor.bottom = newSize.height();
--    monitor.flags = MONITOR_PRIMARY;
--    resetGraphicsPdu.monitorDefArray = &monitor;
++
 +        std::vector<MONITOR_DEF> monitorDefs(static_cast<size_t>(layout.size()));
 +        for (qsizetype i = 0; i < layout.size(); ++i) {
 +            const QRect &g = layout[i].geometry;
@@ -10707,7 +10795,19 @@ index 558a518..7572c6f 100644
 +                destroySurface();
 +                return;
 +            }
-+
+ 
+-    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
+-    resetGraphicsPdu.width = newSize.width();
+-    resetGraphicsPdu.height = newSize.height();
+-    resetGraphicsPdu.monitorCount = 1;
+-
+-    MONITOR_DEF monitor = {};
+-    monitor.left = 0;
+-    monitor.right = newSize.width();
+-    monitor.top = 0;
+-    monitor.bottom = newSize.height();
+-    monitor.flags = MONITOR_PRIMARY;
+-    resetGraphicsPdu.monitorDefArray = &monitor;
 +            surfObj.outputOrigin = g.topLeft();
 +            surfObj.surface = Surface{
 +                .id = surfaceId,
@@ -10931,7 +11031,7 @@ index 558a518..7572c6f 100644
      mapSurfaceToOutputPdu.outputOriginX = 0;
      mapSurfaceToOutputPdu.outputOriginY = 0;
      mapSurfaceToOutputPdu.surfaceId = surfaceId;
-@@ -766,7 +1503,13 @@ void VideoStream::performReset(QSize newSize)
+@@ -766,7 +1500,13 @@ void VideoStream::performReset(QSize newSize)
      if (status != CHANNEL_RC_OK) {
          qCWarning(KRDP) << "MapSurfaceToOutput failed" << status << "surface" << surfaceId;
          destroySurface();
@@ -10945,7 +11045,19 @@ index 558a518..7572c6f 100644
  }
  
  double VideoStream::effectiveProducerFps()
-@@ -842,7 +1585,7 @@ void VideoStream::updateInFlightWindow()
+@@ -809,6 +1549,11 @@ double VideoStream::effectiveProducerFps()
+ 
+ void VideoStream::updateInFlightWindow()
+ {
++    // A stalled VMConnect client should not increase the local transport's frame window.
++    if (d->session->isVmConnectMode()) {
++        return;
++    }
++
+     // Size the in-flight window from the bandwidth-delay product: how many produced frames fit
+     // within the round-trip time. averageRTT() is already windowed; we smooth it a second time
+     // (EWMA) so transient RTT spikes do not immediately inflate the submission window, and floor
+@@ -842,7 +1587,7 @@ void VideoStream::updateInFlightWindow()
  
  void VideoStream::updateAdaptiveQuality()
  {
@@ -10954,7 +11066,7 @@ index 558a518..7572c6f 100644
          return;
      }
  
-@@ -857,7 +1600,10 @@ void VideoStream::updateAdaptiveQuality()
+@@ -857,7 +1602,10 @@ void VideoStream::updateAdaptiveQuality()
      }
  
      const int fps = std::max(1, d->requestedFrameRate.load());
@@ -10966,7 +11078,7 @@ index 558a518..7572c6f 100644
      if (pixels <= 0.0) {
          return;
      }
-@@ -901,25 +1647,48 @@ void VideoStream::sendFrame(const VideoFrame &frame)
+@@ -901,25 +1649,48 @@ void VideoStream::sendFrame(const VideoFrame &frame)
  {
      auto peer = d->session->rdpPeer();
      if (peer->IsWriteBlocked && peer->IsWriteBlocked(peer)) {
@@ -11029,7 +11141,7 @@ index 558a518..7572c6f 100644
      }
  
      QMetaObject::invokeMethod(this, &VideoStream::updateBackpressure, Qt::QueuedConnection);
-@@ -927,16 +1696,28 @@ void VideoStream::sendFrame(const VideoFrame &frame)
+@@ -927,16 +1698,28 @@ void VideoStream::sendFrame(const VideoFrame &frame)
  
  void VideoStream::sendFrameH264(const VideoFrame &frame)
  {
@@ -11062,7 +11174,7 @@ index 558a518..7572c6f 100644
  
      {
          std::lock_guard lock(d->pendingFramesMutex);
-@@ -955,7 +1736,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
+@@ -955,7 +1738,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
      endFramePdu.frameId = frameId;
  
      RDPGFX_SURFACE_COMMAND surfaceCommand;
@@ -11071,7 +11183,7 @@ index 558a518..7572c6f 100644
      surfaceCommand.codecId = RDPGFX_CODECID_AVC420;
      surfaceCommand.contextId = 0;
      surfaceCommand.format = PIXEL_FORMAT_BGRX32;
-@@ -990,29 +1771,37 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
+@@ -990,29 +1773,37 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
      const UINT startStatus = d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
      if (startStatus != CHANNEL_RC_OK) {
          qCWarning(KRDP) << "StartFrame failed" << startStatus << "frameId" << frameId;
@@ -11113,7 +11225,7 @@ index 558a518..7572c6f 100644
          return;
      }
  
-@@ -1044,13 +1833,18 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1044,13 +1835,18 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
          return;
      }
  
@@ -11133,7 +11245,7 @@ index 558a518..7572c6f 100644
      }
  
      RDPGFX_START_FRAME_PDU startFramePdu;
-@@ -1065,9 +1859,9 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1065,9 +1861,9 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
      const RECTANGLE_16 *extents = region16_extents(&*invalidRegion);
  
      RDPGFX_SURFACE_COMMAND surfaceCommand;
@@ -11145,7 +11257,7 @@ index 558a518..7572c6f 100644
      surfaceCommand.format = PIXEL_FORMAT_BGRX32;
      surfaceCommand.left = extents->left;
      surfaceCommand.top = extents->top;
-@@ -1081,8 +1875,19 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1081,8 +1877,19 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
  
      const UINT status = d->gfxContext->SurfaceFrameCommand(d->gfxContext.get(), &surfaceCommand, &startFramePdu, &endFramePdu);
      if (status != CHANNEL_RC_OK) {
@@ -11167,7 +11279,7 @@ index 558a518..7572c6f 100644
      }
  
      region16_uninit(&*invalidRegion);
-@@ -1090,24 +1895,29 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+@@ -1090,24 +1897,29 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
  
  void VideoStream::updateBackpressure()
  {
@@ -11296,7 +11408,7 @@ index d92ff42..42bbea7 100644
      void sendFrame(const VideoFrame &frame);
      void sendFrameH264(const VideoFrame &frame);
 diff --git a/src/VideoStreamSurface.cpp b/src/VideoStreamSurface.cpp
-index a1a59ea..935f35b 100644
+index a1a59ea..f58186d 100644
 --- a/src/VideoStreamSurface.cpp
 +++ b/src/VideoStreamSurface.cpp
 @@ -6,6 +6,7 @@
@@ -11307,7 +11419,7 @@ index a1a59ea..935f35b 100644
  
  #include "krdp_logging.h"
  
-@@ -14,14 +15,32 @@ namespace KRdp
+@@ -14,13 +15,23 @@ namespace KRdp
  
  namespace clk = std::chrono;
  
@@ -11319,29 +11431,34 @@ index a1a59ea..935f35b 100644
  {
  }
  
+-void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
 +VideoStreamSurface::~VideoStreamSurface()
 +{
-+    if (encodedStream) {
-+        encodedStream->stop();
-+        encodedStream.reset();
-+    }
-+    if (sourceStream) {
-+        sourceStream->stopStreaming();
-+        sourceStream.reset();
-+    }
++    stopCapture();
 +    if (pipeWireFd >= 0) {
 +        ::close(pipeWireFd);
 +        pipeWireFd = -1;
 +    }
 +}
 +
- void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
++void VideoStreamSurface::stopCapture()
  {
-+    lastQuality = quality;
      if (encodedStream) {
          encodedStream->stop();
-         encodedStream.reset();
-@@ -38,23 +57,32 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -30,6 +41,12 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+         sourceStream->stopStreaming();
+         sourceStream.reset();
+     }
++}
++
++void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate)
++{
++    lastQuality = quality;
++    stopCapture();
+ 
+     if (mode == VideoStream::EncodingMode::H264) {
+         encodedStream = std::make_unique<PipeWireEncodedStream>();
+@@ -38,23 +55,32 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
          encodedStream->setEncoder(PipeWireEncodedStream::H264Baseline);
          encodedStream->setQuality(quality);
          encodedStream->setMaxFramerate(requestedFrameRate, 1);
@@ -11378,17 +11495,20 @@ index a1a59ea..935f35b 100644
              }
          }
          if (m_stream->streamingEnabled() && nodeId != 0) {
-@@ -77,7 +105,8 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -77,7 +103,11 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
              },
              Qt::QueuedConnection);
          QObject::connect(sourceStream.get(), &PipeWireSourceStream::streamParametersChanged, this, [this]() {
 -            m_stream->setSize(sourceStream->size());
++            if (!sourceStream) {
++                return;
++            }
 +            size = sourceStream->size();
 +            m_stream->onSurfaceSizeChanged(monitorIndex, size);
          });
          QObject::connect(
              sourceStream.get(),
-@@ -90,12 +119,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -90,12 +120,18 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
              },
              Qt::QueuedConnection);
  
@@ -11412,7 +11532,7 @@ index a1a59ea..935f35b 100644
              }
              if (!created) {
                  qCWarning(KRDP) << "Could not create PipeWire source stream" << sourceStream->error();
-@@ -103,8 +138,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
+@@ -103,8 +139,9 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
                  return;
              }
              size = sourceStream->size();
@@ -11423,7 +11543,7 @@ index a1a59ea..935f35b 100644
      }
  }
  
-@@ -119,20 +155,21 @@ void VideoStreamSurface::setStreamingEnabled(bool enabled)
+@@ -119,20 +156,21 @@ void VideoStreamSurface::setStreamingEnabled(bool enabled)
          if (enabled && nodeId != 0) {
              if (encodedStream->state() == PipeWireBaseEncodedStream::Paused) {
                  encodedStream->resume();
@@ -11449,7 +11569,7 @@ index a1a59ea..935f35b 100644
      if (encodedStream) {
          encodedStream->setQuality(quality);
      }
-@@ -140,9 +177,13 @@ void VideoStreamSurface::setVideoQuality(quint8 quality)
+@@ -140,9 +178,13 @@ void VideoStreamSurface::setVideoQuality(quint8 quality)
  
  void VideoStreamSurface::setRequestedSize(const QSize &newSize)
  {
@@ -11463,7 +11583,7 @@ index a1a59ea..935f35b 100644
      }
      if (sourceStream) {
          sourceStream->setRequestedSize(newSize);
-@@ -151,6 +192,9 @@ void VideoStreamSurface::setRequestedSize(const QSize &newSize)
+@@ -151,6 +193,9 @@ void VideoStreamSurface::setRequestedSize(const QSize &newSize)
  
  void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectSerial, int fd)
  {
@@ -11473,7 +11593,7 @@ index a1a59ea..935f35b 100644
      nodeId = newNodeId;
      objectSerial = newObjectSerial;
      pipeWireFd = fd;
-@@ -158,8 +202,13 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
+@@ -158,8 +203,13 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
      if (encodedStream) {
          encodedStream->setObjectSerial(objectSerial);
          encodedStream->setNodeId(nodeId);
@@ -11489,7 +11609,7 @@ index a1a59ea..935f35b 100644
              encodedStream->start();
          }
      }
-@@ -169,26 +218,40 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
+@@ -169,26 +219,40 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
      }
  
      bool created = false;
@@ -11534,7 +11654,7 @@ index a1a59ea..935f35b 100644
      frameData.data = data.data();
      frameData.isKeyFrame = data.isKeyFrame();
      queueFrame(frameData);
-@@ -197,6 +260,7 @@ void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &d
+@@ -197,6 +261,7 @@ void VideoStreamSurface::onPacketReceived(const PipeWireEncodedStream::Packet &d
  void VideoStreamSurface::onFrameReceived(const PipeWireFrame &data)
  {
      VideoFrame frameData;
@@ -11543,7 +11663,7 @@ index a1a59ea..935f35b 100644
      frameData.damage = data.damage.value_or(QRegion(QRect(QPoint(0, 0), frameData.size)));
      if (data.presentationTimestamp) {
 diff --git a/src/VideoStreamSurface.h b/src/VideoStreamSurface.h
-index c0058f6..02e2b98 100644
+index c0058f6..ae06d9e 100644
 --- a/src/VideoStreamSurface.h
 +++ b/src/VideoStreamSurface.h
 @@ -5,6 +5,7 @@
@@ -11554,7 +11674,7 @@ index c0058f6..02e2b98 100644
  #include <memory>
  
  #include <DmaBufHandler>
-@@ -20,12 +21,14 @@ struct Surface {
+@@ -20,13 +21,16 @@ struct Surface {
      uint16_t id = 0;
      uint32_t codecContextId = 0;
      QSize size;
@@ -11568,9 +11688,11 @@ index c0058f6..02e2b98 100644
 +    explicit VideoStreamSurface(VideoStream *stream, int monitorIndex = 0);
 +    ~VideoStreamSurface() override;
  
++    void stopCapture();
      void setActiveEncodingMode(VideoStream::EncodingMode mode, quint8 quality, int requestedFrameRate);
      void setStreamingEnabled(bool enabled);
-@@ -40,13 +43,20 @@ public:
+     void setVideoQuality(quint8 quality);
+@@ -40,13 +44,20 @@ public:
      std::unique_ptr<PipeWireEncodedStream> encodedStream;
      std::unique_ptr<PipeWireSourceStream> sourceStream;
      DmaBufHandler dmaBufHandler;

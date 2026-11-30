@@ -568,14 +568,6 @@ void VideoStream::close()
     d->closing.store(true, std::memory_order_release);
     d->capsConfirmed.store(false, std::memory_order_release);
 
-    for (auto &surf : d->surfaces) {
-        if (surf->encodedStream) {
-            surf->encodedStream->stop();
-        }
-        if (surf->sourceStream) {
-            surf->sourceStream->stopStreaming();
-        }
-    }
     if (d->frameSubmissionThread.joinable()) {
         d->frameSubmissionThread.request_stop();
         d->frameQueueCv.notify_all();
@@ -600,20 +592,25 @@ void VideoStream::close()
         }
 
         resetLocalSurfaceState();
-        if (d->surfaces.size() > 1) {
-            d->surfaces.resize(1);
-        }
         d->gfxContext.reset();
     }
     d->activeEncodingMode.store(-1, std::memory_order_release);
     d->initialized = false;
 
+    // The session thread closes the graphics channel. PipeWire QObjects must be
+    // stopped and destroyed on the capture thread, alongside their queued events.
+    QMetaObject::invokeMethod(this, [this]() {
+        if (d->closing.load(std::memory_order_acquire)) {
+            d->surfaces.resize(1);
+            d->surfaces.front()->stopCapture();
+        }
+    });
     Q_EMIT closed();
 }
 
 void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
 {
-    if (d->session->state() != RdpConnection::State::Streaming || !d->enabled.load(std::memory_order_acquire)) {
+    if (d->closing.load(std::memory_order_acquire) || d->session->state() != RdpConnection::State::Streaming || !d->enabled.load(std::memory_order_acquire)) {
         return;
     }
     d->producedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1552,6 +1549,11 @@ double VideoStream::effectiveProducerFps()
 
 void VideoStream::updateInFlightWindow()
 {
+    // A stalled VMConnect client should not increase the local transport's frame window.
+    if (d->session->isVmConnectMode()) {
+        return;
+    }
+
     // Size the in-flight window from the bandwidth-delay product: how many produced frames fit
     // within the round-trip time. averageRTT() is already windowed; we smooth it a second time
     // (EWMA) so transient RTT spikes do not immediately inflate the submission window, and floor

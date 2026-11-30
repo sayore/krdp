@@ -657,6 +657,11 @@ NetworkDetection *RdpConnection::networkDetection() const
     return d->networkDetection.get();
 }
 
+bool RdpConnection::isVmConnectMode() const
+{
+    return d->transportInfo.vmConnectMode;
+}
+
 bool RdpConnection::isDisallowedLoginUser(const QString &username)
 {
     const QString normalized = username.section(QLatin1Char('\\'), -1).trimmed();
@@ -835,8 +840,8 @@ void RdpConnection::initialize()
     freerdp_settings_set_bool(settings, FreeRDP_HasHorizontalWheel, true);
     freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, true);
 
-    // TODO: Implement network performance detection
-    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, true);
+    // VMConnect uses the host-local Hyper-V transport. Only negotiate network probes for network clients.
+    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, !isVmConnectMode());
 
     freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, true);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, false);
@@ -858,7 +863,9 @@ void RdpConnection::initialize()
     context->inputHandler = d->inputHandler.get();
 
     context->networkDetection = d->networkDetection.get();
-    d->networkDetection->initialize();
+    if (!isVmConnectMode()) {
+        d->networkDetection->initialize();
+    }
 
     if (!d->peer->Initialize(d->peer)) {
         qCWarning(KRDP) << "Unable to initialize peer";
@@ -895,7 +902,6 @@ void RdpConnection::run(std::stop_token stopToken)
             qCWarning(KRDP) << "RDP event loop exiting: unable to get transport event handles";
             break;
         }
-        // Wait for something to happen on the connection.
         const DWORD waitStatus = WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
         if (waitStatus == WAIT_FAILED) {
             qCWarning(KRDP) << "RDP event loop exiting: WaitForMultipleObjects failed";
