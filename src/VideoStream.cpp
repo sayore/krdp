@@ -795,6 +795,11 @@ void VideoStream::setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd
 {
     if (d->surfaces.size() > 1) {
         std::lock_guard gfxLock(d->gfxMutex);
+        destroySurface();
+        {
+            std::lock_guard queueLock(d->frameQueueMutex);
+            d->frameQueue.clear();
+        }
         for (size_t i = 1; i < d->surfaces.size(); ++i) {
             if (d->surfaces[i]->encodedStream) {
                 d->surfaces[i]->encodedStream->stop();
@@ -1189,6 +1194,32 @@ void VideoStream::destroySurface()
     resetLocalSurfaceState();
 }
 
+// Surface mappings use buffer coordinates, but TS_MONITOR_DEF uses the primary monitor as its origin.
+static std::vector<MONITOR_DEF> resetMonitorDefinitions(const QList<RdpMonitor> &layout)
+{
+    QPoint origin;
+    for (const auto &monitor : layout) {
+        if (monitor.isPrimary) {
+            origin = monitor.geometry.topLeft();
+            break;
+        }
+    }
+
+    std::vector<MONITOR_DEF> definitions;
+    definitions.reserve(static_cast<size_t>(layout.size()));
+    for (const auto &monitor : layout) {
+        const QRect rect = monitor.geometry.translated(-origin);
+        definitions.push_back(MONITOR_DEF{
+            .left = rect.left(),
+            .top = rect.top(),
+            .right = rect.right(),
+            .bottom = rect.bottom(),
+            .flags = static_cast<UINT32>(monitor.isPrimary ? MONITOR_PRIMARY : 0),
+        });
+    }
+    return definitions;
+}
+
 void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
 {
     if (!d->gfxContext) {
@@ -1243,17 +1274,7 @@ void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
             return;
         }
 
-        std::vector<MONITOR_DEF> monitorDefs(static_cast<size_t>(layout.size()));
-        for (qsizetype i = 0; i < layout.size(); ++i) {
-            const QRect &g = layout[i].geometry;
-            monitorDefs[static_cast<size_t>(i)] = MONITOR_DEF{
-                .left = g.left(),
-                .top = g.top(),
-                .right = g.left() + g.width(),
-                .bottom = g.top() + g.height(),
-                .flags = static_cast<UINT32>(layout[i].isPrimary ? MONITOR_PRIMARY : 0),
-            };
-        }
+        auto monitorDefs = resetMonitorDefinitions(layout);
 
         RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu = {};
         resetGraphicsPdu.width = static_cast<UINT32>(bounds.width());
@@ -1284,7 +1305,6 @@ void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
                 return;
             }
 
-            surfObj.outputOrigin = g.topLeft();
             surfObj.surface = Surface{
                 .id = surfaceId,
                 .codecContextId = codecCtxId,
@@ -1347,20 +1367,10 @@ void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
         const QRect bounds = monitorLayoutBoundingRect(greeterLayout);
 
         if (greeterLayout.size() > 1 && !bounds.isEmpty()) {
-            std::vector<MONITOR_DEF> monitorDefs(static_cast<size_t>(greeterLayout.size()));
-            for (qsizetype i = 0; i < greeterLayout.size(); ++i) {
-                const QRect &g = greeterLayout[i].geometry;
-                if (greeterLayout[i].isPrimary) {
-                    primaryIdx = i;
-                }
-                monitorDefs[static_cast<size_t>(i)] = MONITOR_DEF{
-                    .left = g.left(),
-                    .top = g.top(),
-                    .right = g.left() + g.width(),
-                    .bottom = g.top() + g.height(),
-                    .flags = static_cast<UINT32>(greeterLayout[i].isPrimary ? MONITOR_PRIMARY : 0),
-                };
-            }
+            primaryIdx = std::distance(greeterLayout.cbegin(), std::find_if(greeterLayout.cbegin(), greeterLayout.cend(), [](const auto &m) {
+                                           return m.isPrimary;
+                                       }));
+            auto monitorDefs = resetMonitorDefinitions(greeterLayout);
 
             RDPGFX_RESET_GRAPHICS_PDU resetPdu = {};
             resetPdu.width = static_cast<UINT32>(bounds.width());
@@ -1434,22 +1444,13 @@ void VideoStream::performReset(int triggerMonitorIndex, QSize triggerSize)
     auto &surfObj = *d->surfaces[0];
     std::vector<MONITOR_DEF> monitorDefs;
     if (authenticated && requested.size() > 1 && monitorLayoutBoundingRect(requested).size() == triggerSize) {
-        monitorDefs.reserve(static_cast<size_t>(requested.size()));
-        for (const auto &m : requested) {
-            monitorDefs.push_back(MONITOR_DEF{
-                .left = m.geometry.left(),
-                .top = m.geometry.top(),
-                .right = m.geometry.left() + m.geometry.width(),
-                .bottom = m.geometry.top() + m.geometry.height(),
-                .flags = static_cast<UINT32>(m.isPrimary ? MONITOR_PRIMARY : 0),
-            });
-        }
+        monitorDefs = resetMonitorDefinitions(requested);
     } else {
         monitorDefs.push_back(MONITOR_DEF{
             .left = 0,
             .top = 0,
-            .right = triggerSize.width(),
-            .bottom = triggerSize.height(),
+            .right = triggerSize.width() - 1,
+            .bottom = triggerSize.height() - 1,
             .flags = MONITOR_PRIMARY,
         });
     }

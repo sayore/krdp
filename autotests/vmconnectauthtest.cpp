@@ -30,6 +30,7 @@
 #include "InBandGreeter.h"
 #include "RdpConnection.h"
 #include "Server.h"
+#include "VideoStream.h"
 
 namespace
 {
@@ -1270,6 +1271,7 @@ private Q_SLOTS:
             return 0;
         };
 
+        QByteArray lastReset;
         auto parseGfxStream = [&](const QByteArray &compressed) {
             BYTE *uncomp = nullptr;
             UINT32 uncompLen = 0;
@@ -1294,6 +1296,9 @@ private Q_SLOTS:
                     break;
                 }
                 gfxCmdIds.push_back(cmdId);
+                if (cmdId == RDPGFX_CMDID_RESETGRAPHICS) {
+                    lastReset = QByteArray(reinterpret_cast<const char *>(uncomp + off), pduLen);
+                }
                 if (cmdId == 0x000C && pduLen >= 12) { // RDPGFX_CMDID_ENDFRAME
                     const uint32_t fid = static_cast<uint32_t>(uncomp[off + 8]) | (static_cast<uint32_t>(uncomp[off + 9]) << 8)
                         | (static_cast<uint32_t>(uncomp[off + 10]) << 16) | (static_cast<uint32_t>(uncomp[off + 11]) << 24);
@@ -1415,6 +1420,11 @@ private Q_SLOTS:
         QVERIFY(std::find(gfxCmdIds.begin(), gfxCmdIds.end(), 0x0002u /* WIRETOSURFACE_2 */) != gfxCmdIds.end());
 
         // 3. Simulate Windows VMConnect double-CapsAdvertise (#2) right after Frame 1!
+        // Restore fullscreen with a secondary monitor to the left of the primary.
+        conn.videoStream()->setRequestedMonitorLayout({
+            {.geometry = QRect(-1280, 0, 1280, 720)},
+            {.geometry = QRect(0, 0, 1280, 720), .isPrimary = true},
+        });
         const size_t cmdsBeforeReAdv = gfxCmdIds.size();
         const size_t framesBeforeReAdv = endFrameIds.size();
         QVERIFY(sendAll(fds[1], buildRdpGfxCapsAdvertiseDvc(ho.userId, gfxCbId, gfxDvcId)));
@@ -1434,12 +1444,19 @@ private Q_SLOTS:
         }
         QVERIFY(sawCapsConfirm2);
 
+        QVERIFY(lastReset.size() >= 60);
+        QCOMPARE(qFromLittleEndian<quint32>(lastReset.constData() + 16), 2u);
+        QCOMPARE(qFromLittleEndian<qint32>(lastReset.constData() + 20), -1280);
+        QCOMPARE(qFromLittleEndian<qint32>(lastReset.constData() + 28), -1);
+        QCOMPARE(qFromLittleEndian<qint32>(lastReset.constData() + 40), 0);
+        QCOMPARE(qFromLittleEndian<qint32>(lastReset.constData() + 56), MONITOR_PRIMARY);
+
         // 4. Test coalesced FrameAcknowledge + real wire FastPath Mouse & Keyboard input!
         // Trigger 2 focus-change redraws by clicking Username field (640, 332) then Password field (640, 404),
         // acknowledge ONLY the latest frameId, and verify subsequent frames still flow without stalling.
         const size_t framesBeforeClicks = endFrameIds.size();
-        QVERIFY(sendAll(fds[1], buildFastPathMousePdu(0x9000 /* DOWN|BUTTON1 */, 640, 332)));
-        QVERIFY(sendAll(fds[1], buildFastPathMousePdu(0x1000 /* BUTTON1 up */, 640, 332)));
+        QVERIFY(sendAll(fds[1], buildFastPathMousePdu(0x9000 /* DOWN|BUTTON1 */, 1280 + 640, 332)));
+        QVERIFY(sendAll(fds[1], buildFastPathMousePdu(0x1000 /* BUTTON1 up */, 1280 + 640, 332)));
         QVERIFY(pumpServerPdus(3000, [&]() {
             return endFrameIds.size() > framesBeforeClicks;
         }));
